@@ -5,11 +5,6 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Adopt a Net Lane: Panola Mountain Banding Station</title>
 
-<!-- =====================================================================
-     SPECIES TEXT: edit the name and description of each bird here.
-     Descriptions may use <b>bold</b> and <a href='...'>links</a>.
-     A link left as href='' shows as plain text until you add the address.
-     ===================================================================== -->
 <script>
 window.SPECIES = {
   // Net 4
@@ -47,7 +42,7 @@ window.SPECIES = {
 
   // Net 21
   nrws: { name: "Northern Rough-winged Swallow", description: "<b>Flocks of Northern Rough-winged Swallows visit net 21 in the summer. We banded 20 this season.</b> (See more on <a href='https://www.facebook.com/share/p/1DW1N6cXgk/'>Facebook</a> | <a href='https://www.instagram.com/p/DYbAwedjZZT/'>Instagram</a>)" },
-  hesp: { name: "Henslow's Sparrow",       description: "<b>Panola doesn't often band Henslow's Sparrows. This is the second year in a row this has visited net 21. This sparrow was banded on Halloween day.</b> (See more on <a href='https://www.facebook.com/share/p/1ALPBVary4/'>Facebook</a> | <a href='https://www.instagram.com/p/DfN1ZABGSIG/'>Instagram</a>)" },
+  hesp: { name: "Henslow's Sparrow",       description: "<b>Panola doesn't often band Henslow's Sparrows. This is the second year in a row this species has visited net 21. This sparrow was banded on Halloween day.</b> (See more on <a href='https://www.facebook.com/share/p/1ALPBVary4/'>Facebook</a> | <a href='https://www.instagram.com/p/DfN1ZABGSIG/'>Instagram</a>)" },
 
   // Net 22
   amwo: { name: "American Woodcock",       description: "<b>On Valentine's Day, we banded an American Woodcock male. He was displaying early morning, and found his way into net 22.</b> (See more on <a href='https://www.facebook.com/share/1CfrkmSkvq/'>Facebook</a> | <a href='https://www.instagram.com/p/DUwB-TeDweg/'>Instagram</a>)" },
@@ -77,7 +72,7 @@ window.SPECIES = {
 
 html, body {
   margin: 0;
-  /* No page background: the page is transparent around the map. */
+
   background: transparent;
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
                "Helvetica Neue", Arial, sans-serif;
@@ -85,8 +80,7 @@ html, body {
 }
 
 .page {
-  /* Fit the whole map on screen: full width on phones, limited by the screen
-     height on wide screens. */
+
   width: min(100%, 900px, calc((100vh - 2rem) * 1362 / 1689));
   width: min(100%, 900px, calc((100svh - 2rem) * 1362 / 1689));
   min-width: min(100%, 320px);
@@ -172,8 +166,7 @@ html, body {
   transform: none;
   transition: opacity 300ms ease, transform 300ms ease, visibility 0s;
 }
-/* The card sits at the top or bottom of the map, away from the species
-   that was clicked. */
+
 .card.at-bottom { bottom: calc(var(--banner-bottom) + 2%); }
 .card.at-top    { top:    calc(var(--banner-top) + 2%); }
 
@@ -200,7 +193,7 @@ html, body {
   top: 0.35rem;
   right: 0.35rem;
   width: 2.1rem;
-  height: 2.1rem;          /* big enough to tap on a phone */
+  height: 2.1rem;          
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -296,11 +289,6 @@ html, body {
 <body>
 <main class="page">
 
-  <!-- ===================================================================
-       ADOPT A NET LANE: edit the text and the two button links here.
-       The "Adopt net N" link in each species card uses the same address
-       as the "Contact us" button.
-       =================================================================== -->
   <section id="adopt" class="adopt">
     <h2>Adopt a Net Lane</h2>
     <p>
@@ -321,8 +309,6 @@ html, body {
       <div class="body"></div>
     </section>
 
-    <!-- The map (panomap.svg) is embedded below. To use a new export of the
-         map, replace everything from <svg ... to the matching </svg>. -->
     <div id="map" aria-label="Map of mist nets at Panola Mountain Banding Station">
 <svg width="100%" height="100%" viewBox="0 0 1362 1689" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xml:space="preserve" xmlns:serif="http://www.serif.com/" style="fill-rule:evenodd;clip-rule:evenodd;stroke-linejoin:round;stroke-miterlimit:2;">
     <g transform="matrix(1,0,0,1,-476.275,-99.2593)">
@@ -1531,7 +1517,6 @@ html, body {
     });
   }
 
-  // "Adopt net N" line at the end of each species card.
   function addAdoptLink(sp) {
     const contact = document.getElementById("adopt-contact");
     if (!contact || !sp.dataset.net) return;
