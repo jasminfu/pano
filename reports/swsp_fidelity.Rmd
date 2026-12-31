@@ -1,0 +1,2572 @@
+---
+title: "Swamp Sparrow Site Fidelity"
+author: "Panola Mountain Banding Station"
+date: "2026-12-30"
+output:
+  bookdown::html_document2:
+    toc: true
+    toc_float: true
+    number_sections: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+library(tidyverse)
+library(readxl)
+library(scales)
+library(splines)
+library(marked)
+library(ggiraph)
+library(leaflet)
+# Makes the random draws for the CIs reproducible
+set.seed(2026)
+theme_set(theme_bw())
+data_file <- "pano_data.xlsx"
+```
+
+```{r cleaning, include=FALSE}
+# add_season() turns a date into three columns:
+add_season <- function(df) {
+  df %>%
+    mutate(
+      # Column 1 - season: the fall year. month(date) < 6 is TRUE for Jan–May, so those months get last year's label
+      season = year(date) - (month(date) < 6),
+      # Column 2 - dos: days since Sep 15 of that season
+      dos = as.integer(date - make_date(season, 9, 15)),
+      # Column 3 - period: two-week period, 1 to 18. dos%/%14 is integer division, and pmin(..., 18) folds late May into period 18
+      period = pmin(dos %/% 14 + 1, 18)) %>%
+    filter(dos >= 0)}
+# A June–mid-September date ends up with a negative dos, and filter(dos >= 0) drops it
+
+# add_binom_ci() adds proportion k/n with its exact (Clopper–Pearson) 95% CI
+add_binom_ci <- function(df, k, n) {
+  df %>%
+    mutate(p  = {{ k }} / {{ n }},
+           lo = qbeta(0.025, {{ k }}, {{ n }} - {{ k }} + 1),
+           hi = qbeta(0.975, {{ k }} + 1, {{ n }} - {{ k }}))}
+
+# dos_label() formats calendar date of a day-of-season, e.g. dos_label(28) = "Oct 13"
+# Period k starts on day (k - 1) * 14
+dos_label <- function(dos) format(ymd("2001-09-15") + dos, "%b %d")
+
+# Day-of-season of the 1st of each month, to put month names on date axes
+month_dos <- c(Oct = 16, Nov = 47, Dec = 77, Jan = 108, Feb = 139, Mar = 167, Apr = 198, May = 228)
+
+# scale_x_season(): x-axis with month names
+# start = first day shown (0 = Sep 15, 16 = Oct 1)
+scale_x_season <- function(start = 0) {
+  scale_x_continuous(
+    breaks = month_dos,
+    labels = names(month_dos),
+    limits = c(start, 259),
+    # Don't drop bars that straddle the start date
+    oob = oob_keep,
+    expand = expansion(mult = c(0, 0.01)))}
+
+# period_dates: the date range each period covers (e.g. period 3 = "Oct 13–Oct 26")
+period_dates <-
+  str_c(dos_label((1:18 - 1) * 14), " to ", dos_label(c(1:17 * 14 - 1, 258)))
+# In leap years, ranges after Feb 29 start and end one day earlier
+# Every period is 14 days except last one: 21 days to take the rest of May (May 11–May 31)
+
+# scale_x_period(): x-axis for figures binned by every 2 weeks
+# first = first period shown
+scale_x_period <- function(first = 1) {
+  list(
+    scale_x_continuous(
+      # Put labels in the middle of each period
+      breaks = (first:18 - 0.5) * 14,
+      labels = period_dates[first:18],
+      minor_breaks = NULL,
+      limits = c((first - 1) * 14, 18 * 14),
+      oob = oob_keep,
+      expand = expansion(mult = 0.01)),
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)))}
+
+# Net locations, for the map
+nets <- read_excel(data_file, sheet = "nets")
+
+# Cleaning data
+swsp <- read_excel(data_file, sheet = "captures", guess_max = 1e5) %>%
+  filter(species == "SWSP",
+         # Exclude same day recaptures from analysis
+         !str_detect(coalesce(notes, ""), "Same Day Recapture")) %>% 
+  mutate(
+    date = make_date(year, month, day),
+    band = as.character(band),
+    # In data, bands beginning in '99990' are mortalities
+    died =
+      str_starts(band, "99990") |
+      str_detect(str_to_lower(coalesce(notes, "")), "died|killed"),
+    # Age recorded at this capture, only used to work out age_season below
+    recorded_age = case_when(
+      # First-winter bird = HY (Sep–Dec) or SY (Jan–May)
+      calendar_age %in% c("HY", "SY") ~ "First winter",
+      # Adult = AHY (Sep–Dec) or ASY (Jan–May)
+      calendar_age == "ASY" ~ "Adult",
+      calendar_age == "AHY" & month >= 9 ~ "Adult",
+      # Unknown = AHY (Jan–May)
+      .default = "Unknown")) %>%
+  # Keep earliest captures of the day to eliminate unflagged same day recaps
+  arrange(band, date, time) %>%
+  distinct(band, date, .keep_all = TRUE) %>%
+  add_season() %>%
+  # Season the bird was first seen at PANO
+  mutate(first_season = min(season),
+         .by = band) %>%
+  # capture_type is assigned within each bird-season
+  mutate(
+    repeat_capture = row_number() > 1,
+    capture_type = case_when(
+      # Caught in an earlier season
+      season > first_season ~ "Return from earlier season",
+      # Birds only caught in one winter
+      row_number() > 1 ~ "Recapture from one season",
+      # First capture, but already banded
+      code == "R" ~ "Return from earlier season",
+      .default = "Newly banded") %>%
+      factor(
+        levels = c(
+          "Newly banded",
+          "Return from earlier season",
+          "Recapture from one season")),
+    .by = c(band, season)) %>%
+  # age_season: age from all of the bird's captures that season
+  # This is the only age used in the analyses, so every model gives a bird the same age
+  # The recorded age alone leaves an AHY bird captured in Jan–May as "Unknown",
+  # even when it was aged earlier that season
+  mutate(
+    age_season = case_when(
+      # Banded in an earlier season, so no longer in its first winter
+      season > first_season ~ "Adult",
+      # Otherwise the first age recorded that season (rows are in date order)
+      # The earliest capture is used because HY and AHY are told apart in fall
+      .default = first(recorded_age[recorded_age != "Unknown"], default = "Unknown")),
+    .by = c(band, season)) %>%
+  # Dropped so that there is only one age column
+  select(-recorded_age)
+
+# sunrise_hour(): sunrise at PANO in local clock time, as a decimal hour (7.5 = 7:30)
+# Standard NOAA formula; within about 4 minutes of the times in the sessions sheet
+sunrise_hour <- function(date, lat = 33.64, lon = -84.19) {
+  # Day of year as an angle
+  g <- 2 * pi / 365 * (yday(date) - 1.25)
+  eqtime <- 229.18 * (0.000075 + 0.001868 * cos(g) - 0.032077 * sin(g) - 0.014615 * cos(2 * g) - 0.040849 * sin(2 * g))
+  decl <- 0.006918 - 0.399912 * cos(g) + 0.070257 * sin(g) - 0.006758 * cos(2 * g) + 0.000907 * sin(2 * g) -
+    0.002697 * cos(3 * g) + 0.00148 * sin(3 * g)
+  phi <- lat * pi / 180
+  ha <- acos(cos(90.833 * pi / 180) / (cos(phi) * cos(decl)) - tan(phi) * tan(decl)) * 180 / pi
+  # Hours from UTC: -5 (EST) or -4 (EDT)
+  utc <- as.numeric(format(as.POSIXct(str_c(date, " 12:00"), tz = "America/New_York"), "%z")) / 100
+  (720 - 4 * (lon + ha) - eqtime) / 60 + utc}
+
+# wind = mean hourly wind speed (mph) while nets were open, from the weather
+# sheet (mean gusts are r = 0.94 with it, so either would do)
+sessions <- read_excel(data_file, sheet = "sessions") %>%
+  mutate(
+    open  = hour(time_open) + minute(time_open) / 60,
+    close = hour(time_closed) + minute(time_closed) / 60,
+    # early_hours = net-hours from opening until 2 hours after sunrise
+    # calculated by net-hours × the proportion of the session before then
+    # (assumes the nets in a session shared the same hours)
+    early_hours = net_hours * pmax(0, pmin(close, sunrise_hour(as_date(date)) + 2) - open) / (close - open)) %>%
+  # Some dates have 2 rows (sub-sessions): add their net hours together
+  summarise(
+    net_hours = sum(net_hours, na.rm = TRUE),
+    early_hours = sum(early_hours, na.rm = TRUE),
+    # Opening time of the first sub-session
+    open = min(open),
+    .by = date) %>%
+  # Drop the dummy time
+  mutate(date = as_date(date)) %>%
+  filter(net_hours > 0) %>%
+  left_join(
+    read_excel(data_file, sheet = "weather") %>%
+      mutate(date = as_date(datetime)) %>%
+      # Calculate means of the hourly weather for duration of banding session
+      # Wind (mph), temperature (°C), cloud cover (%), relative humidity (%)
+      summarise(
+        wind = mean(wind_speed_mph),
+        temp = mean(temperature),
+        cloud = mean(cloud_cover),
+        humidity = mean(relative_humidity),
+        .by = date),
+    by = "date") %>%
+  add_season()
+
+# Split off sessions with no weather data
+no_weather <- sessions %>% filter(is.na(temp))
+sessions <- sessions %>% filter(!is.na(temp))
+
+# swsp_effort keeps only the captures from dates with known net-hours and weather
+# Capture dates with no net-hours in the sessions sheet are left out of analyses that use net effort
+# Dates with no weather data are dropped (captures and net-hours), because the CJS models need temperature and humidity
+swsp_effort <-
+  swsp %>%
+  semi_join(sessions, by = "date")
+
+# swsp_aged keeps only the birds of known age that season, for the within-season CJS models
+# Unknown ages are left out instead of given their own category, so that age compares first-winter birds with adults only
+# Every candidate model uses swsp_aged, so their AICs are comparable
+swsp_aged <- filter(swsp_effort, age_season != "Unknown")
+
+# add_period(): two-week period 1 to 18, counted from Sep 15 + shift days (18 also takes the rest of May)
+add_period <- function(df, shift = 0) mutate(df, period = pmin((dos - shift) %/% 14 + 1, 18))
+
+# get_period_covs(): one row per season × two-week period, with total net-hours and net-hour-weighted weather - period covariates used for CJS models
+get_period_covs <- function(shift = 0) {
+  sessions %>%
+    add_period(shift) %>%
+    summarise(net_hrs = sum(net_hours),
+              early_hrs = sum(early_hours),
+              across(c(wind, temp, cloud, humidity),
+                     function(x) weighted.mean(x, net_hours, na.rm = TRUE)),
+              .by = c(season, period)) %>%
+    # Versions used in the CJS formulas
+    mutate(log_net_hrs = log(net_hrs),
+           # +1 because two periods have no early hours
+           log_early_hrs = log(early_hrs + 1),
+           # 0 = 10°C; +1 = 10°C warmer
+           temp10 = (temp - 10) / 10,
+           # 0 = clear, 1 = full cloud
+           cloud1 = cloud / 100,
+           # 0 = 75% humidity; +1 = 10 percentage points more humid
+           humid10 = (humidity - 75) / 10)}
+
+period_covs <- get_period_covs()
+
+# Colours for the capture types, in the order of the factor levels
+type_colours <- c("#7FB3D5", "#F5B041", "#1F618D")
+
+# session_counts is SWSP per session and capture type
+session_counts <- swsp_effort %>%
+  summarise(n = n(),
+            n_repeat = sum(repeat_capture),
+            .by = c(date, capture_type)) %>%
+  complete(date = sessions$date,
+           capture_type,
+           fill = list(n = 0, n_repeat = 0)) %>%
+  inner_join(sessions, by = "date")
+```
+
+# Introduction
+
+The purpose of this report is to explore wintering Swamp Sparrow site fidelity at the Panola Mountain Banding Station (PANO). Swamp Sparrows regularly winter in the Power of Flight area.
+
+Not all Swamp Sparrows are wintering residents. Some migrate through PANO in the fall and spring, and some may move in and out of the area during the winter. We hypothesized that there are transients in the population, and that the proportion of transients changes throughout the season. We also estimated how often Swamp Sparrows return to PANO in later seasons and whether they are recaptured in the same nets. Finally, we built a network of recaptures among the nets to compare net fidelity between first-winter birds and adults, and to look for indicators of wintering territories.
+
+# Methods
+
+## Study site and banding
+
+The banding station at Panola Mountain State Park uses 12 mist nets (Figure \@ref(fig:net-map)). We operated mist nets approximately once every two weeks, weather permitting. Nets were usually opened around sunrise and run for about four hours. We recorded opening and closing times for each net. For partially operated sessions without documentation on which nets were opened/closed, we used the session’s opening and closing times for all active nets.
+
+```{r net-map, fig.cap=str_c("Mist nets at PANO. Hover over a net to see when it was established and retired. Dates are approximate: each is the earliest likely date.", if (any(is.na(nets$lat))) str_c(" Retired nets without coordinates are not shown (nets ", str_flatten_comma(nets$net[is.na(nets$lat)], " and "), ")."))}
+# Names must match status below
+net_colours <- c("Current" = "#2E86C1", "Retired" = "#C3CDD4")
+
+nets %>%
+  filter(!is.na(lat)) %>%
+  mutate(
+    status = if_else(retired, "Retired", "Current"),
+    # Text shown when hovering over a net (<b> = bold, <br> = new line)
+    hover = str_c(
+      "<b>Net ", net, "</b> (", str_to_lower(status), ")",
+      "<br>Established: ", format(date_established, "%b %d, %Y"),
+      # Only retired nets have a retired date
+      if_else(retired,
+              str_c("<br>Retired: ", format(date_retired, "%b %d, %Y")),
+              ""))) %>%
+  # Nets in the same place share one dot, so show them all in its hover text
+  mutate(hover = str_c(hover, collapse = "<br><br>"),
+         .by = c(lat, long)) %>%
+  # Draw current nets on top
+  arrange(desc(retired)) %>%
+  leaflet() %>%
+  addProviderTiles("Esri.WorldImagery") %>%
+  addCircleMarkers(~long, ~lat,
+                   # HTML() makes the bold text and new lines work
+                   label = ~map(hover, htmltools::HTML),
+                   radius = 5,
+                   color = "white",
+                   weight = 1,
+                   # Fade retired nets
+                   opacity = ~if_else(retired, 0.6, 1),
+                   fillColor = ~unname(net_colours[status]),
+                   fillOpacity = ~if_else(retired, 0.6, 1)) %>%
+  addLegend("topright",
+            colors = unname(net_colours),
+            labels = names(net_colours),
+            opacity = 1,
+            title = "Mist nets")
+```
+
+## Data preparation
+
+As we were only interested in wintering sparrows, a season was defined as September 15 to May 31 and labelled by its fall year (e.g. the 2022 season is September 15, 2022 to May 31, 2023). As PANO operates roughly once every two weeks, each season was divided into 18 two-week periods.
+
+If a bird was captured multiple times in a banding session, only the first capture of the day was included, to ensure release at the banding table did not impact the fidelity analysis.
+
+```{r unknown-age, include=FALSE}
+# Number of birds of unknown age (one row per bird per season)
+unknown_age_n <-
+  swsp %>%
+  filter(age_season == "Unknown") %>%
+  distinct(band, season) %>%
+  nrow()
+```
+
+Age was taken from all of a bird's captures in a season. A bird banded in an earlier season was an adult. Otherwise, we used the first age recorded that season (HY or SY = first winter, AHY in September to December or ASY = adult), which gives an age to birds recorded as AHY from January to May that were aged earlier in the season. Birds of unknown age (`r unknown_age_n` of `r comma(n_distinct(swsp$band, swsp$season))`, counting a bird once per season) were excluded from the persistence, return and net fidelity models, so that age compares first-winter birds with adults.
+
+```{r effort, include=FALSE}
+effort_loss <-
+  swsp %>%
+  anti_join(bind_rows(sessions, no_weather),
+            by = "date") %>%
+  summarise(dates = n_distinct(date),
+            captures = n(),
+            total = nrow(swsp),
+            pct = 100 * captures / total)
+
+# Proportion of SWSP captures by 2 hours after sunrise
+early_captures <- swsp_effort %>%
+  filter(!is.na(time)) %>%
+  summarise(
+    proportion = mean(hour(time) + minute(time) / 60 <= sunrise_hour(date) + 2)) %>%
+  pull(proportion)
+```
+
+Net-hours were not recorded for `r effort_loss$dates` dates, so `r effort_loss$captures` of `r comma(effort_loss$total)` captures (`r round(effort_loss$pct)`%) were excluded from analyses that use net effort.`r if (nrow(no_weather) > 0) str_c(" Banding dates without weather data (", str_c(format(no_weather$date, "%B %d, %Y"), collapse = "; "), ") were also excluded from these analyses.")`
+
+## Capture rates
+Capture rates are Swamp Sparrows per 100 net-hours, using total net-hours. We divided captures into three types:
+
+- **Newly banded:** a bird's first capture at the station, even if it was captured again later.
+- **Return from earlier season:** any capture of a bird that was banded in an earlier season.
+- **Recapture from one season:** a bird captured again during its first season at the station.
+
+We also calculated the percentage of captures in each two-week period that were within-season recaptures (birds already captured in the same season).
+
+We compared capture rates among seasons to see whether Swamp Sparrow captures changed over the study period, using a linear trend with and without 2007, the first season, to check whether it had a large influence on the trend.
+
+```{r season-rates-calc, include=FALSE}
+season_rates <-
+  session_counts %>%
+  filter(season >= 2007) %>%
+  # One row per session date
+  summarise(n = sum(n),
+            .by = c(season, date, net_hours)) %>%
+  # One row per season
+  summarise(captures = sum(n),
+            net_hours = sum(net_hours),
+            sessions = n(),
+            last_date = max(date),
+            .by = season) %>%
+  mutate(rate = 100 * captures / net_hours,
+         # FALSE if there are no sessions from March onward yet (season still in progress)
+         complete = last_date >= make_date(season + 1, 3, 1)) %>%
+  arrange(season)
+
+# Linear trend, with and without 2007 (first season: lowest capture rate and late starts)
+# change = SWSP per 100 net-hours gained or lost per season
+season_trends <-
+  # Start at 2007 and 2008
+  c(2007, 2008) %>%
+  map(function(first) {
+    d <- filter(season_rates, season >= first)
+    # Fit linear regression of capture rate by season
+    m <- lm(rate ~ season, data = d)
+    tibble(seasons = str_c(min(d$season), "–", max(d$season)),
+           n = nrow(d),
+           # Slope - how much capture rate has changed through season
+           change = coef(m)[["season"]],
+           # Lower 95% confidence limit of the slope (lives in column 1)
+           lo = confint(m)["season", 1],
+           # Upper 95% confidence limit of the slope (lives in column 2)
+           hi = confint(m)["season", 2],
+           # p-value for the slope (lives in column 4)
+           p = summary(m)$coefficients["season", 4],
+           # r-squared value: the variation in capture rate that linear regression accounts for
+           r2 = summary(m)$r.squared)}) %>%
+  # Stack two rows into one table
+  list_rbind()
+
+# Average start time in 2007, in hours after sunrise
+start_2007 <-
+  sessions %>%
+  filter(season == 2007) %>%
+  summarise(start = mean(open - sunrise_hour(date))) %>%
+  pull(start)
+
+# Capture rate in 2007
+rate_2007 <-
+  season_rates %>%
+  filter(season == 2007) %>%
+  pull(rate)
+```
+
+## Transients and persistence
+We fit a time-since-marking (TSM) Cormack-Jolly-Seber (CJS) model. Instead of a single φ (phi) for survival probability, we estimated φ₁ for the first interval after capture, and φ₂₊ for subsequent intervals. Here, φ is persistence: the chance that a bird is still present at PANO in the next two-week period. We use "newly captured" for a bird's first capture of a season.
+
+- **φ₁ (newly captured birds)** estimates persistence from the first capture of the season to the next two-week period. This group contains residents and transients. This value is predicted to be lower than φ₂₊ because transients are captured once and then leave.
+- **φ₂₊ (residents)** estimates persistence for all intervals after the first interval. Because transients have already left and were not recaptured, this group will mostly consist of true residents.
+
+From φ₁ and φ₂₊, we estimated τ (tau), the proportion of newly captured birds that are transients: τ = 1 - φ₁ / φ₂₊. This allows for some residents leaving or dying. We also calculated the maximum possible τ (1 - φ₁), which is the proportion of transients if every disappearance was a transient (i.e. no resident left or died).
+
+We assumed mortality to have minimal impact over one two-week period, so we did not focus on estimating survival in this model. Newly banded birds that died at the station were removed because they could never be recaptured.
+
+We compared 4 candidate models using AIC, where ΔAIC is the difference from the best-supported model. All assume capture probability (p) depends on the log of net-hours until 2 hours after sunrise, mean temperature and mean relative humidity (see Capture probability).
+
+- **Model 1: No transients.** One φ over entire season
+- **Model 2: Constant proportion of transients.** φ₁ is lower than φ₂₊ by a fixed amount throughout the season
+- **Model 3: Proportion of transients changes with first-capture date.** Separate curves for φ₁ and φ₂₊ for different first-capture dates
+- **Model 4: Proportion of transients changes with first-capture date + age.** Separate curves for φ₁ and φ₂₊ for different aged birds
+
+We calculated 95% CIs for φ and τ with a bootstrap: we refit the best-supported model to 200 random resamples of the birds. Standard errors were not reliable because φ₂₊ was close to 100% for part of the season.
+
+To check whether the results depended on where the two-week periods start, we refit the models with the start date shifted between September 10 and 22 (six start dates in total).
+
+```{r within-season, include=FALSE}
+# cjs_data(): capture histories and predictors
+# shift moves the start of the periods by that many days
+cjs_data <- function(shift = 0) {
+  swsp_aged %>%
+    # Remove deaths, since they could never be recaptured
+    filter(!died) %>%
+    # Label each row with its two-week period, numbered 1 to 18
+    add_period(shift) %>%
+    # Caught in at least one period
+    # age_season is the same for every capture of a bird in a season, so it is carried along instead of joined later
+    distinct(band, season, age_season, period) %>%
+    # Mark periods bird was caught with 1
+    mutate(caught = 1L) %>%
+    # Add the periods the bird wasn't caught as 0s
+    complete(nesting(band, season, age_season),
+             period = 1:18,
+             fill = list(caught = 0L)) %>%
+    # Join the 18 digits into one string
+    summarise(ch = str_c(caught, collapse = ""),
+              .by = c(band, season, age_season)) %>%
+    mutate(across(c(age_season, season), factor)) %>%
+    # Without band numbers, process.data() combines identical histories and counts them in freq
+    # The results are the same, but the models fit faster
+    select(-band) %>%
+    # process.data() needs a plain data frame
+    as.data.frame() %>%
+    process.data(model = "CJS",
+                 # Label each bird by season
+                 groups = "season",
+                 # Number the periods from 1
+                 begin.time = 1) %>%
+    # Keep the processed data (proc) and its design data (ddl) together
+    # ddl has one row for every Phi and p the model can estimate
+    list(proc = ., ddl = make.design.data(.)) %>%
+    # Predictors for Phi (staying for 2 weeks or more), for each bird-interval row
+    modify_in(
+      c("ddl", "Phi"),
+      function(d) d %>%
+        mutate(
+          # First vs. later interval
+          tsm = factor(if_else(Age == 0, "first", "later")),
+          # Period number
+          Time_n = as.numeric(as.character(time)),
+          # 1 if this is the first interval after capture
+          i_first = as.numeric(tsm == "first"),
+          # 1 if this is a later interval
+          i_later = 1 - i_first,
+          # 1 for first winter birds, 0 for adults
+          first_winter = as.numeric(age_season == "First winter"))) %>%
+    # Predictors for p (capture probability), matched by season and period
+    modify_in(
+      c("ddl", "p"),
+      function(d) d %>%
+        # Turn season and period into numbers so they match get_period_covs()
+        mutate(
+          season_n = as.numeric(as.character(season)),
+          period = as.numeric(as.character(time))) %>%
+        left_join(get_period_covs(shift),
+                  by = c("season_n" = "season", "period")) %>%
+        mutate(
+          # If no banding, set p to 0
+          fix = if_else(is.na(net_hrs), 0, NA),
+          # Replace missing values with 0 (values are irrelevant where p is fixed)
+          across(c(log_net_hrs, log_early_hrs, temp10, cloud1, humid10, wind),
+                 function(x) coalesce(x, 0))))}
+
+# fit_cjs(): fit one model
+fit_cjs <- function(data, phi, p, hessian = TRUE) {
+  crm(data$proc,
+      data$ddl,
+      # TRUE calculates standard errors
+      hessian = hessian,
+      # Don't combine identical histories
+      accumulate = FALSE,
+      # Search for the best-fitting values
+      method = "nlminb",
+      model.parameters = list(Phi = list(formula = phi),
+                              p = list(formula = p)))}
+
+# aic_table(): compare a named list of fits
+# dAIC = 0 is the best supported
+aic_table <- function(fits) {
+  tibble(model = names(fits),
+         # Number of coefficients the model estimated
+         parameters = map_dbl(fits, function(f) length(unlist(f$results$beta))),
+         AIC = map_dbl(fits, function(f) f$results$AIC)) %>%
+    # Difference from the best model
+    mutate(dAIC = AIC - min(AIC)) %>%
+    arrange(dAIC)}
+
+# ns_curve(): write the formula text for a curve in Phi through the season
+# knots = where the curve can bend, in period numbers
+# ends = first and last period of the curve
+# Subtracting shift / 14 keeps them on the same calendar dates when the periods move
+ns_curve <- function(knots, ends, shift = 0) {
+  sprintf("ns(Time_n, knots = c(%s), Boundary.knots = c(%s))",
+          str_c(knots - shift / 14, collapse = ", "),
+          str_c(ends - shift / 14, collapse = ", "))}
+
+# ns_all(): one curve for the whole season
+ns_all <- function(shift = 0) ns_curve(c(6, 12), c(1, 17), shift)
+
+# ns_split(): separate curves for first intervals and residents
+ns_split <- function(shift = 0) {
+  str_c("-1 + tsm + i_first:", ns_all(shift),
+        " + i_later:", ns_curve(c(8, 12), c(3, 17), shift))}
+
+# p depends on net-hours until 2 h after sunrise, temperature and humidity in every model
+p_main <- ~ log_early_hrs + temp10 + I(temp10^2) + humid10
+
+# Set up candidate models
+mods <-
+  c(
+    # 1. No transients: one Phi over entire season
+    "φ(season-date) p(net-hours until 2 h after sunrise + temp + humidity)" =
+      ns_all(),
+    # 2. A constant proportion of transients: first-interval Phi differs by a fixed amount throughout the season
+    "φ(TSM + season-date) p(net-hours until 2 h after sunrise + temp + humidity)" =
+      str_c("tsm + ", ns_all()),
+    # 3. Transients change with first-capture date: separate curves for first and later intervals
+    "φ(TSM × season-date) p(net-hours until 2 h after sunrise + temp + humidity)" =
+      ns_split(),
+    # 4. Transients change with first-capture date (previous model) + different first/later Phi for different aged birds
+    "φ(TSM × season-date + TSM × age) p(net-hours until 2 h after sunrise + temp + humidity)" =
+      str_c(ns_split(), " + i_first:first_winter + i_later:first_winter")) %>%
+  # Turn the text into formulas
+  map(function(rhs) as.formula(str_c("~ ", rhs)))
+
+# Fit each model in mods to the same data
+main_data <- cjs_data()
+fits <- map(mods,
+            function(phi) fit_cjs(main_data, phi, p_main))
+```
+
+```{r phi-tau-calc, include=FALSE}
+# Pick the simplest of the best-supported models
+best <-
+  aic_table(fits) %>%
+  # Models within 2 AIC of the best are about equally supported
+  filter(dAIC <= 2) %>%
+  # Fewest parameters (AIC breaks ties)
+  slice_min(tibble(parameters, AIC), n = 1) %>%
+  pull(model)
+
+# Bootstrap for the 95% CIs of Phi and tau: refit the best model to 200 random resamples of the birds
+# Standard errors don't work here, because resident Phi is close to 100% for part of the season
+# This takes a minute or two, so the results are saved and only run again when the data or model change
+boot_file <- "swsp_fidelity_boot.rds"
+# A code that changes when the data or model change
+boot_key <- rlang::hash(list(main_data$proc$data,
+                             main_data$ddl$p,
+                             format(mods[[best]]),
+                             format(p_main)))
+if (!file.exists(boot_file) || readRDS(boot_file)$key != boot_key) {
+  # Number of bird-seasons with each capture history
+  freq <- main_data$proc$data$freq
+  # How many times each history is picked in each resample (one column per resample)
+  boot_freq <- rmultinom(200, sum(freq), freq)
+  # Refit the model to each resample, using all but 2 of the computer's cores
+  boot_fits <- parallel::mclapply(
+    seq_len(ncol(boot_freq)),
+    function(i) {
+      d <- main_data
+      d$proc$data$freq <- boot_freq[, i]
+      # capture.output() hides the progress messages
+      capture.output(fit <- fit_cjs(d, mods[[best]], p_main, hessian = FALSE))
+      fit$results$beta$Phi},
+    mc.cores = max(1, parallel::detectCores() - 2))
+  # Stop if any refit failed, so incomplete results are never saved
+  stopifnot(map_lgl(boot_fits, is.numeric))
+  saveRDS(list(key = boot_key, beta = do.call(cbind, boot_fits)), boot_file)}
+# Phi coefficients (logit scale), with one column per resample
+boot_beta <- readRDS(boot_file)$beta
+
+# Phi for newly caught birds and residents in each period, from the best model
+phi <-
+  # Make every combination of periods 3-17 and "first" or "later"
+  expand_grid(Time_n = 3:17,
+              tsm = factor(c("first", "later"))) %>%
+  mutate(
+    # 1 for newly caught birds, 0 otherwise
+    i_first = as.numeric(tsm == "first"),
+    # The opposite: 1 for birds already caught that season
+    i_later = 1 - i_first) %>%
+  (function(grid) {
+    # Turn the table into the numbers the model's formula uses
+    X <- model.matrix(mods[[best]], grid)
+    # Get the model's estimated Phi coefficients (logit scale)
+    beta <- fits[[best]]$results$beta$Phi
+    mutate(grid,
+           est = as.vector(
+             # plogis() converts from the logit scale to a probability 0-1
+             plogis(
+               # X %*% beta multiplies and adds these up to get one prediction per row
+               X %*% beta)),
+           # Phi from each of the 200 resamples
+           # asplit() splits the result by row, so each row of the table holds its own values in draws
+           draws = asplit(plogis(X %*% boot_beta), 1))})() %>%
+  select(Time_n, tsm, est, draws) %>%
+  # The middle day of each period, for placing it on the x-axis
+  mutate(mid = (Time_n - 0.5) * 14)
+
+# Resident persistence Jan 19 to Mar 1 (periods 10-12), quoted in the Results
+winter_phi <-
+  phi %>%
+  filter(tsm == "later", between(Time_n, 10, 12)) %>%
+  # Lower 95% confidence limit
+  mutate(lo = map_dbl(draws, quantile, 0.025))
+
+# Proportion of newly caught birds that are transients (tau) in each period
+tau <-
+  phi %>%
+  # Put newly caught birds and residents side by side, one row per period
+  pivot_wider(names_from = tsm,
+              values_from = c(est, draws)) %>%
+  mutate(
+    # Best estimate of tau
+    tau = 1 - est_first / est_later,
+    # Calculate tau again for each of the 200 resamples
+    tau_draws = map2(draws_first,
+                     draws_later,
+                     function(first, later) 1 - first / later),
+    # Lower and upper 95% confidence limits: the middle 95% of the resamples
+    lo = map_dbl(tau_draws, quantile, 0.025),
+    hi = map_dbl(tau_draws, quantile, 0.975),
+    # Maximum possible tau: every bird that disappeared was a transient
+    bound = 1 - est_first)
+
+# tau_text(): tau for one period with its 95% CI, as text for the Results
+tau_text <- function(period_n) {
+  tau %>%
+    filter(Time_n == period_n) %>%
+    # %.0f = a number with no decimals, %% = a percent sign
+    mutate(text = sprintf("%.0f%% (95%% CI %.0f-%.0f%%)",
+                          100 * tau,
+                          # Keep the limits between 0 and 100%
+                          100 * pmax(lo, 0),
+                          100 * pmin(hi, 1))) %>%
+    pull(text)}
+```
+
+```{r period-check, include=FALSE}
+# Verify if the results depend on when the two-week periods start
+# In previous models, season starts on Sep 15
+# Start dates are moved to September 10, 12, 18, 20 and 22
+# dAIC_constant = how much worse the "constant proportion of transients" model is
+# Above ~2 in every row = the proportion of transients changes through the season, wherever the periods start
+shift_check <-
+  # Days before (-) or after (+) Sep 15
+  c(-5, -3, 0, 3, 5, 7) %>%
+  map(function(shift) {
+    # Models 2 (constant proportion of transients) and 3 (proportion changes with date)
+    phi_formulas <-
+      list(constant = str_c("~ tsm + ", ns_all(shift)),
+           changing = str_c("~ ", ns_split(shift))) %>%
+      map(as.formula)
+
+    # Capture histories, using the moved periods
+    cjs_data(shift) %>%
+      # Fit both models (standard errors aren't needed here)
+      (function(d) map(phi_formulas,
+                       function(phi) fit_cjs(d, phi, p_main, hessian = FALSE)))() %>%
+      # Phi and tau on the same calendar dates for every start: the middle of periods 3-14
+      (function(fit) expand_grid(period = 3:14,
+                                 tsm = factor(c("first", "later"))) %>%
+         mutate(
+           # The same date, in the moved period numbers
+           Time_n = period - shift / 14,
+           i_first = as.numeric(tsm == "first"),
+           i_later = 1 - i_first) %>%
+         # Phi from the changing model, converted to a probability 0-1
+         mutate(est = as.vector(
+           plogis(
+             model.matrix(phi_formulas$changing, .) %*% fit$changing$results$beta$Phi))) %>%
+         select(period, tsm, est) %>%
+         # Put newly caught birds and residents side by side
+         pivot_wider(names_from = tsm,
+                     values_from = est) %>%
+         mutate(start = dos_label(shift),
+                tau = 1 - first / later,
+                dAIC_constant = fit$constant$results$AIC - fit$changing$results$AIC))()}) %>%
+  # Stack the six start dates into one table
+  list_rbind()
+
+# Table of tau for each start date (rows) at the middle of each current period (columns)
+shift_check %>%
+  mutate(date = dos_label((period - 0.5) * 14),
+         tau = round(tau, 2),
+         dAIC_constant = round(dAIC_constant, 1)) %>%
+  select(start, dAIC_constant, date, tau) %>%
+  pivot_wider(names_from = date,
+              values_from = tau) %>%
+  # Show every column
+  print(width = Inf)
+
+# Figure of tau for each start date
+# Lines close together = the choice of start date does not drive the result
+# Fall and spring agree well, but December does not: with a Sep 12 start
+# tau drops below 0, so do not quote exact December values
+shift_check %>%
+  ggplot(aes((period - 0.5) * 14,
+             tau,
+             group = start,
+             colour = start == "Sep 15")) +
+  geom_hline(yintercept = 0, colour = "grey50") +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.6) +
+  # Draw the current start on top
+  geom_line(data = function(d) filter(d, start == "Sep 15"),
+            linewidth = 1.3) +
+  scale_colour_manual(values = c(`TRUE` = "#922B21", `FALSE` = "grey65"),
+                      name = NULL,
+                      labels = c(`TRUE` = "Sep 15 (used here)",
+                                 `FALSE` = "Sep 10, 12, 18, 20 or 22")) +
+  scale_x_period(first = 3) +
+  # End at 100% (the lower limit is left open because tau can drop below 0)
+  scale_y_continuous(labels = percent,
+                     limits = c(NA, 1),
+                     expand = expansion(mult = c(0.05, 0))) +
+  labs(x = "Two-week period of first capture this season (as defined from Sep 15)",
+       y = "% of newly captured birds that are transients (τ)",
+       title = "Proportion of transients (τ) by start date of the two-week periods",
+       caption = "Point estimates only. Below 0% = the model failed to give a sensible estimate.") +
+  theme(legend.position = "top")
+
+# shift_range(): lowest to highest tau across the start dates for one period, as text for the Results
+shift_range <- function(period_n) {
+  shift_check %>%
+    filter(period == period_n) %>%
+    pull(tau) %>%
+    range() %>%
+    (function(x) sprintf("%.0f-%.0f%%", 100 * x[1], 100 * x[2]))()}
+```
+
+## Capture probability
+
+We estimated capture probability (p), the chance that a bird present at PANO is captured in a two-week period, to account for birds that were present but not captured.
+
+The within-season capture probability models use net-hours until 2 hours after sunrise instead of total net-hours, because `r round(100 * early_captures)`% of Swamp Sparrows with a recorded capture time were captured by then. These were counted from when the nets opened. For each session, we took the proportion of the time open that was before 2 hours after sunrise and multiplied it by the session's net-hours. For example, 10 nets open from 6:45 to 12:00 with sunrise at 7:00 is 52.5 net-hours in total, and 22.5 net-hours until 2 hours after sunrise. This assumes that the nets in a session shared the same opening and closing times. Sunrise was calculated from the date and location of the station, and net-hours were summed across all sessions in each two-week period.
+
+To determine whether p differs under multiple conditions, we fit another set of candidate models, using the best-supported model for φ (TSM × season-date) in every model and varying p. We tested 12 candidate models for p. The first two use total net-hours. The other ten use net-hours until 2 hours after sunrise, either alone or with the covariates listed. Net-hours are log-transformed in every model.
+
+- **Total net-hours:** Captures vary by net-hours for the whole session.
+- **Total net-hours + temperature + humidity:** Captures vary by net-hours for the whole session, temperature and humidity.
+- **Net-hours until 2 hours after sunrise:** Captures vary by net-hours until 2 hours after sunrise only.
+- **+ Temperature:** Captures vary by the average hourly temperature for the duration of the banding session. Temperature is squared in this model to let the line bend, so that capture probability can rise, level off and then fall.
+- **+ Humidity:** Captures vary by average relative humidity for the duration of the banding session.
+- **+ Temperature + humidity:** Captures vary by both temperature and humidity.
+- **+ Cloud:** Captures vary by cloud cover. Cloud cover may impact net visibility.
+- **+ Temperature + humidity + cloud:** Captures vary by cloud cover when temperature and humidity are accounted for.
+- **+ Wind:** Captures vary by average wind speed.
+- **+ Age:** Captures vary by age.
+- **+ Date:** Captures vary by time of year.
+- **+ Temperature + humidity + date:** Captures vary by temperature and humidity when time of year is accounted for.
+
+```{r detection, include=FALSE}
+# Curve that lets p change smoothly through the season
+date_curve <- "ns(period, knots = c(7, 12), Boundary.knots = c(3, 16))"
+
+# Candidate models for p
+# Phi stays the same (TSM × season-date) and only p changes, so AICs are comparable
+det_fits <-
+  list(
+    "p(total net-hours)" =
+      ~ log_net_hrs,
+    "p(total net-hours + temp + humidity)" =
+      ~ log_net_hrs + temp10 + I(temp10^2) + humid10,
+    "p(net-hours until 2 h after sunrise)" =
+      ~ log_early_hrs,
+    "p(net-hours until 2 h after sunrise + temp)" =
+      ~ log_early_hrs + temp10 + I(temp10^2),
+    "p(net-hours until 2 h after sunrise + humidity)" =
+      ~ log_early_hrs + humid10,
+    "p(net-hours until 2 h after sunrise + cloud)" =
+      ~ log_early_hrs + cloud1,
+    # update() adds cloud to the main model for p
+    "p(net-hours until 2 h after sunrise + temp + humidity + cloud)" =
+      update(p_main, ~ . + cloud1),
+    "p(net-hours until 2 h after sunrise + wind)" =
+      ~ log_early_hrs + wind,
+    "p(net-hours until 2 h after sunrise + age)" =
+      ~ log_early_hrs + age_season,
+    "p(net-hours until 2 h after sunrise + date)" =
+      as.formula(str_c("~ log_early_hrs + ", date_curve)),
+    "p(net-hours until 2 h after sunrise + temp + humidity + date)" =
+      as.formula(str_c("~ log_early_hrs + temp10 + I(temp10^2) + humid10 + ", date_curve))) %>%
+  # Fit each model
+  map(function(p) fit_cjs(
+    main_data,
+    mods[["φ(TSM × season-date) p(net-hours until 2 h after sunrise + temp + humidity)"]],
+    p)) %>%
+  # Add the temperature + humidity model, which was already fit above
+  c("p(net-hours until 2 h after sunrise + temp + humidity)" =
+      fits["φ(TSM × season-date) p(net-hours until 2 h after sunrise + temp + humidity)"] %>%
+      # Drop its old name so it takes the new one
+      unname())
+
+# Compare the models
+det_aic <- aic_table(det_fits)
+
+# daic_vs_main(): how much worse a model's AIC is than the main model (net-hours until 2 h after sunrise + temp + humidity)
+daic_vs_main <- function(name) {
+  # Turn the table into a list of AICs that can be looked up by model name
+  aic <-
+    det_aic %>%
+    select(model, AIC) %>%
+    deframe()
+  aic[[name]] - aic[["p(net-hours until 2 h after sunrise + temp + humidity)"]]}
+
+# Sampled periods from Oct 13 to May 10
+temp_dat <- filter(period_covs, between(period, 3, 17))
+
+# p_at(): capture probability (95% CI) at given temperatures and humidities, and median net-hours until 2 h after sunrise
+# The default is 10°C and median humidity
+p_at <- function(temp = 10, humidity = median(temp_dat$humidity)) {
+  r <- det_fits[["p(net-hours until 2 h after sunrise + temp + humidity)"]]$results
+  # Turn the values into the numbers the model's formula uses
+  X <- model.matrix(
+    p_main,
+    tibble(log_early_hrs = log(median(temp_dat$early_hrs) + 1),
+           temp10 = (temp - 10) / 10,
+           humid10 = (humidity - 75) / 10))
+  # Find which coefficients belong to p (the rest are for Phi)
+  is_p <- str_starts(names(unlist(r$beta)), "p\\.")
+  # Prediction for each row (logit scale)
+  fit <- as.vector(X %*% r$beta$p)
+  # Standard error of each prediction
+  se <- sqrt(rowSums((X %*% r$beta.vcv[is_p, is_p]) * X))
+  # Convert to probabilities 0-1, with 95% confidence limits (1.96 standard errors either side)
+  tibble(temp,
+         humidity,
+         est = plogis(fit),
+         lo = plogis(fit - 1.96 * se),
+         hi = plogis(fit + 1.96 * se))}
+
+# odds_ratio(): effect of one predictor on capture probability as an odds ratio (95% CI), as text for the Results
+odds_ratio <- function(name, term) {
+  r <- det_fits[[name]]$results
+  # exp() turns the coefficient into an odds ratio
+  # c(0, -1.96, 1.96) gives the estimate, then the lower and upper 95% confidence limits
+  or <- exp(r$beta$p[[term]] +
+              c(0, -1.96, 1.96) * sqrt(diag(r$beta.vcv)[[str_c("p.", term)]]))
+  sprintf("%.2f, 95%% CI %.2f-%.2f", or[1], or[2], or[3])}
+```
+
+## Known residents and wintering window
+
+We defined 'known residents' as birds that were:
+
+- Captured at least 14 days apart within one season, OR
+- Already banded at PANO in an earlier season
+
+Newly banded birds that did not meet either definition are not necessarily transients: some passed through, but others may have stayed without being captured again.
+
+We inferred a wintering window from the persistence models. It starts when the estimated proportion of transients (τ) first falls below 50%, and ends before the sharp drop in resident persistence (φ₂₊) in mid-April.
+
+```{r winter-window, include=FALSE}
+# Wintering window: change the dates here (Sep 2001 to May 2002, only month and day matter)
+# The figure, panels, caption and text all follow
+# In leap years the end is one day earlier
+
+# Start: tau first drops below 50%
+winter_start <- as.integer(ymd("2001-11-10") - ymd("2001-09-15"))
+# End: last period before resident Phi collapses
+winter_end <- as.integer(ymd("2002-04-12") - ymd("2001-09-15"))
+
+# One row per bird-season
+bird_seasons <-
+  swsp %>%
+  summarise(first_date = min(date),
+            last_date = max(date),
+            first_dos = min(dos),
+            last_dos = max(dos),
+            n_caught = n(),
+            # TRUE if the bird was banded in an earlier season
+            returning = first(capture_type) == "Return from earlier season",
+            .by = c(band, season)) %>%
+  mutate(
+    # Days from first to last capture that season (the shortest possible stay)
+    stay = last_dos - first_dos,
+    # Known resident: caught at least 14 days apart that season, OR banded here in an earlier season
+    resident = stay >= 14 | returning)
+
+# Number of birds caught in both fall and spring of a season, but never inside the window
+fall_spring_n <-
+  swsp %>%
+  summarise(
+    fall_spring =
+      any(dos < winter_start) &
+      any(dos > winter_end) &
+      !any(between(dos, winter_start, winter_end)),
+    .by = c(band, season)) %>%
+  pull(fall_spring) %>%
+  # Each TRUE counts as 1
+  sum()
+```
+
+## Return between seasons
+
+We fit a second set of TSM CJS models to estimate how many Swamp Sparrows return to PANO in later seasons. Each bird has one capture history, with one entry per season instead of one per two-week period. Here, φ is the return rate: the chance that a bird survives and comes back to PANO the next season. Birds that died and birds that wintered elsewhere look the same, so φ is a minimum estimate of site fidelity.
+
+- **φ₁ (after a bird's first season)** estimates return after the first season a bird was captured. This group contains residents and transients.
+- **φ₂₊ (after later seasons)** estimates return for all intervals after the first interval. Only birds that returned after their first season are in this group, so it will mostly consist of birds that winter here.
+
+We did not estimate τ from these models. φ₁ can also be low because young birds die or settle elsewhere, so 1 - φ₁ / φ₂₊ would not be only transients.
+
+All birds of known age were included, because φ₁ accounts for transients. Birds that died at the station were removed because they could never return.
+
+We compared 6 candidate models for φ using AIC. First-capture date and age are from the bird's first season.
+
+- **Model 1: One return rate.** One φ after every season
+- **Model 2: Lower return after the first season.** φ₁ and φ₂₊ differ
+- **Model 3: φ₁ changes with first-capture date.** Transients are more common in fall, so birds first captured in fall should return less
+- **Model 4: φ₁ and φ₂₊ change with first-capture date.** Separate effects of first-capture date on φ₁ and φ₂₊
+- **Model 5: φ₁ changes with first-capture date + length of stay.** φ₁ also differs for birds captured again at least 14 days later in their first season
+- **Model 6: φ₁ changes with first-capture date + age.** φ₁ also differs for different aged birds
+
+We also compared 5 candidate models for p, the chance that a bird present at PANO is captured at least once in a season. We used the best-supported model for φ in each: constant p, total net-hours, net-hours until 2 hours after sunrise, mean temperature and net-hours until 2 hours after sunrise with temperature.
+
+To check whether the results depended on including all birds, we refit the models with only birds captured during the wintering window. Their histories start in the first season they were captured during the window.
+
+```{r between-season, include=FALSE}
+# Predictors for p: one row per season, with total net-hours and net-hour-weighted temperature
+season_covs <-
+  sessions %>%
+  # Start in the first season with Swamp Sparrow captures
+  filter(season >= min(swsp_effort$season)) %>%
+  summarise(net_hrs = sum(net_hours),
+            early_hrs = sum(early_hours),
+            temp = weighted.mean(temp, net_hours),
+            .by = season) %>%
+  # Versions used in the CJS formulas
+  mutate(log_net_hrs = log(net_hrs),
+         log_early_hrs = log(early_hrs),
+         # 0 = 10°C; +1 = 10°C warmer
+         temp10 = (temp - 10) / 10)
+
+# between_data(): capture histories and predictors, with one history per bird
+# start and end = first and last day of season a bird must be captured between to be included
+# The default includes every bird
+between_data <- function(start = 0, end = Inf) {
+  birds <-
+    swsp_effort %>%
+    # Remove birds that died, since they could never return
+    filter(!any(died), .by = band) %>%
+    mutate(included = between(dos, start, end)) %>%
+    filter(any(included), .by = band) %>%
+    # Start each history in the first season the bird was included
+    filter(season >= min(season[included]), .by = band) %>%
+    # Remove birds of unknown age in that season, as in swsp_aged
+    # (in later seasons every bird is an adult, so only the first season can be unknown)
+    filter(age_season[which.min(date)] != "Unknown", .by = band)
+  birds %>%
+    # Captured at least once that season
+    distinct(band, season) %>%
+    # Mark seasons bird was captured with 1
+    mutate(caught = 1L) %>%
+    # Add the seasons the bird wasn't captured as 0s
+    complete(band,
+             season = min(swsp_effort$season):max(sessions$season),
+             fill = list(caught = 0L)) %>%
+    # Join the digits into one string
+    summarise(ch = str_c(caught, collapse = ""),
+              .by = band) %>%
+    # Add predictors from the bird's first season
+    left_join(
+      birds %>%
+        filter(season == min(season), .by = band) %>%
+        arrange(date) %>%
+        summarise(first_dos = min(dos[included]),
+                  # 1 if captured again at least 14 days later that season
+                  stayed = as.numeric(max(dos) - min(dos) >= 14),
+                  age_season = first(age_season),
+                  .by = band),
+      by = "band") %>%
+    mutate(
+      # First-capture date in 30-day units, where 0 = Dec 24 (day 100)
+      first_date30 = (first_dos - 100) / 30,
+      # 1 for first winter birds, 0 for adults
+      first_winter = as.numeric(age_season == "First winter")) %>%
+    # process.data() needs a plain data frame
+    as.data.frame() %>%
+    process.data(model = "CJS",
+                 # Number the occasions by season
+                 begin.time = min(swsp_effort$season)) %>%
+    list(proc = ., ddl = make.design.data(.)) %>%
+    # Predictors for Phi (returning the next season)
+    modify_in(
+      c("ddl", "Phi"),
+      function(d) d %>%
+        mutate(
+          # First vs. later interval
+          tsm = factor(if_else(Age == 0, "first", "later")),
+          # 1 if this is the interval after the bird's first season
+          i_first = as.numeric(tsm == "first"),
+          # 1 if this is a later interval
+          i_later = 1 - i_first)) %>%
+    # Predictors for p (capture probability), matched by season
+    modify_in(
+      c("ddl", "p"),
+      function(d) d %>%
+        mutate(season = as.numeric(as.character(time))) %>%
+        left_join(season_covs, by = "season"))}
+
+# Set up candidate models for Phi
+between_mods <-
+  c(
+    # 1. One return rate after every season
+    "φ(constant)" =
+      "1",
+    # 2. Different return rates after the first season and after later seasons
+    "φ(TSM)" =
+      "-1 + tsm",
+    # 3. Return after the first season changes with first-capture date
+    "φ(TSM + φ₁ date)" =
+      "-1 + tsm + i_first:first_date30",
+    # 4. Return after the first season and after later seasons both change with first-capture date
+    "φ(TSM × date)" =
+      "-1 + tsm + i_first:first_date30 + i_later:first_date30",
+    # 5. Model 3 + different return for birds captured again at least 14 days later in their first season
+    "φ(TSM + φ₁ date + φ₁ stay)" =
+      "-1 + tsm + i_first:first_date30 + i_first:stayed",
+    # 6. Model 3 + different return for different aged birds
+    "φ(TSM + φ₁ date + φ₁ age)" =
+      "-1 + tsm + i_first:first_date30 + i_first:first_winter") %>%
+  # Turn the text into formulas
+  map(function(rhs) as.formula(str_c("~ ", rhs)))
+
+# Fit each model to all birds, then to birds captured during the wintering window
+between_all <- between_data()
+between_window <- between_data(winter_start, winter_end)
+between_fits <- map(between_mods,
+                    function(phi) fit_cjs(between_all, phi, ~ 1))
+window_fits <- map(between_mods,
+                   function(phi) fit_cjs(between_window, phi, ~ 1))
+
+# Candidate models for p
+# Phi stays the same (model 5) and only p changes, so AICs are comparable
+between_p_fits <-
+  list("p(total net-hours)" = ~ log_net_hrs,
+       "p(net-hours until 2 h after sunrise)" = ~ log_early_hrs,
+       "p(temp)" = ~ temp10,
+       "p(net-hours until 2 h after sunrise + temp)" = ~ log_early_hrs + temp10) %>%
+  map(function(p) fit_cjs(between_all,
+                          between_mods[["φ(TSM + φ₁ date + φ₁ stay)"]],
+                          p)) %>%
+  # Add the model with constant p, which was already fit above
+  c("p(constant)" = unname(between_fits["φ(TSM + φ₁ date + φ₁ stay)"]))
+```
+
+```{r between-season-calc, include=FALSE}
+# daic_between(): how much worse one model's AIC is than another's
+daic_between <- function(name, than, fits = between_fits) {
+  fits[[name]]$results$AIC - fits[[than]]$results$AIC}
+
+# return_rate(): return rate (95% CI) from one model, for each row of grid
+return_rate <- function(model, phi, grid) {
+  r <- model$results
+  # Turn the table into the numbers the model's formula uses
+  X <- model.matrix(phi, grid)
+  # Coefficients for Phi come first, then p
+  k <- seq_along(r$beta$Phi)
+  # Prediction for each row (logit scale)
+  fit <- as.vector(X %*% r$beta$Phi)
+  # Standard error of each prediction
+  se <- sqrt(rowSums((X %*% r$beta.vcv[k, k]) * X))
+  # Convert to probabilities 0-1, with 95% confidence limits
+  mutate(grid,
+         est = plogis(fit),
+         lo = plogis(fit - 1.96 * se),
+         hi = plogis(fit + 1.96 * se))}
+
+# Return rates after the first season and after later seasons, for all birds and for birds captured during the wintering window
+between_rates <-
+  list("All birds" = between_fits,
+       "Birds captured during the wintering window" = window_fits) %>%
+  map(function(fits) return_rate(
+    fits[["φ(TSM)"]],
+    between_mods[["φ(TSM)"]],
+    tibble(tsm = factor(c("first", "later"))))) %>%
+  list_rbind(names_to = "birds")
+
+# rate_text(): return rate with its 95% CI, as text for the Results
+rate_text <- function(which_tsm, which_birds = "All birds") {
+  between_rates %>%
+    filter(tsm == which_tsm, birds == which_birds) %>%
+    mutate(text = sprintf("%.0f%% (95%% CI %.0f-%.0f%%)", 100 * est, 100 * lo, 100 * hi)) %>%
+    pull(text)}
+
+# between_or(): effect on return after the first season as an odds ratio (95% CI), from model 5
+between_or <- function(term) {
+  r <- between_fits[["φ(TSM + φ₁ date + φ₁ stay)"]]$results
+  b <- r$beta$Phi[[term]]
+  se <- sqrt(diag(r$beta.vcv)[[str_c("Phi.", term)]])
+  # exp() turns the coefficient and its confidence limits into odds ratios
+  sprintf("%.2f, 95%% CI %.2f-%.2f", exp(b), exp(b - 1.96 * se), exp(b + 1.96 * se))}
+
+# Capture probability per season, from the model with constant p
+between_p_est <-
+  between_fits[["φ(TSM + φ₁ date + φ₁ stay)"]]$results %>%
+  (function(r) plogis(
+    r$beta$p[["(Intercept)"]] +
+      c(0, -1.96, 1.96) * sqrt(diag(r$beta.vcv)[["p.(Intercept)"]])))()
+
+# Number of birds, and number captured again in a later season
+between_n <-
+  list(all = between_all, window = between_window) %>%
+  map(function(d) c(birds = nrow(d$proc$data),
+                    returned = sum(str_count(d$proc$data$ch, "1") > 1)))
+```
+
+## Net fidelity
+
+```{r net-fidelity, include=FALSE}
+# First season with net numbers for nearly every capture
+first_net_season <- 2016
+# Habitat at the nets
+wet_nets <- c(8, 15)
+tree_nets <- c(4, 18, 19)
+
+# Every capture since then, with a reason if it can't be used
+net_all <-
+  swsp %>%
+  # Remove birds that died
+  filter(!any(died), .by = band) %>%
+  filter(season >= first_net_season) %>%
+  # Net numbers are stored as text, and unknown nets ("??") become NA
+  mutate(net = suppressWarnings(as.numeric(net))) %>%
+  left_join(select(nets, net, lat, long, date_established, date_retired),
+            by = "net") %>%
+  mutate(use = case_when(
+    is.na(net) ~ "No net number",
+    is.na(lat) ~ "No coordinates",
+    date < as_date(date_established) | date > as_date(date_retired) ~ "Net not in use",
+    .default = "Used"))
+
+# Number of captures excluded for each reason
+net_excluded <- table(factor(net_all$use,
+                             levels = c("No net number", "No coordinates", "Net not in use")))
+no_coord_nets <- sort(unique(net_all$net[net_all$use == "No coordinates"]))
+
+net_caps <-
+  net_all %>%
+  filter(use == "Used") %>%
+  arrange(band, date) %>%
+  # Text, so nets can be looked up by name in net_dist
+  mutate(net = as.character(net))
+
+# Position of every net used, in metres
+# One degree of latitude = 111,320 m
+net_m <-
+  nets %>%
+  filter(net %in% net_caps$net) %>%
+  # Text, to match net_caps
+  transmute(net = as.character(net),
+            x = long * 111320 * cos(mean(lat) * pi / 180),
+            y = lat * 111320)
+
+# Distance in metres between every pair of nets used
+net_dist <-
+  net_m %>%
+  column_to_rownames("net") %>%
+  dist() %>%
+  as.matrix()
+
+# capture_pairs(): every pair of captures of the same bird, as row numbers i and j of caps
+capture_pairs <- function(caps) {
+  rows <-
+    caps %>%
+    mutate(row = row_number()) %>%
+    select(band, season, row)
+  inner_join(rows, rows,
+             by = "band",
+             suffix = c("_i", "_j"),
+             relationship = "many-to-many") %>%
+    # Keep each pair once
+    filter(row_i < row_j) %>%
+    mutate(type = if_else(season_i == season_j, "Within a season", "Between seasons"))}
+
+# max_distances(): maximum distance between the captures of each bird
+max_distances <- function(pairs, net) {
+  pairs %>%
+    mutate(d = net_dist[cbind(net[row_i], net[row_j])]) %>%
+    summarise(max_m = max(d), .by = c(type, band))}
+
+# distance_bin(): groups of distances for the figure
+distance_bin <- function(m) {
+  cut(m,
+      breaks = c(-Inf, 0, 50, 100, 150, 200, Inf),
+      labels = c("0\n(same net)", "1-50", "51-100", "101-150", "151-200", ">200"))}
+
+# net_stats(): mean and median maximum distance, and % of birds in each distance group
+net_stats <- function(d) {
+  bind_rows(
+    d %>%
+      summarise(Mean = mean(max_m), Median = median(max_m), .by = type) %>%
+      pivot_longer(-type, names_to = "stat"),
+    d %>%
+      count(type, stat = distance_bin(max_m), .drop = FALSE) %>%
+      mutate(value = n / sum(n), .by = type) %>%
+      mutate(stat = as.character(stat)) %>%
+      select(type, stat, value))}
+
+# shuffle_nets(): row numbers of caps, shuffled among the birds captured on the same day
+# Its own function because the comparisons by age below use the same shuffle
+# ave() is used instead of a grouped mutate because it returns the row numbers directly
+shuffle_nets <- function(caps) {
+  ave(seq_len(nrow(caps)), caps$date,
+      FUN = function(i) i[sample.int(length(i))])}
+
+# net_test(): compare the captures with captures where nets are shuffled among the birds captured on the same day
+n_shuffles <- 1000
+net_test <- function(caps) {
+  pairs <- capture_pairs(caps)
+  observed <- net_stats(max_distances(pairs, caps$net))
+  map(seq_len(n_shuffles), function(k) {
+    net_stats(max_distances(pairs, caps$net[shuffle_nets(caps)]))}) %>%
+    list_rbind() %>%
+    # The middle 95% of the shuffles is the range expected by chance
+    summarise(chance = mean(value),
+              lo = quantile(value, 0.025),
+              hi = quantile(value, 0.975),
+              .by = c(type, stat)) %>%
+    left_join(observed, by = c("type", "stat")) %>%
+    # Number of birds
+    left_join(count(max_distances(pairs, caps$net), type, name = "birds"), by = "type")}
+
+# Same shuffles every time the report is knitted
+set.seed(2026)
+net_tests <-
+  list("All captures" = net_caps,
+       "Wintering window only" = filter(net_caps, between(dos, winter_start, winter_end))) %>%
+  map(net_test) %>%
+  list_rbind(names_to = "captures")
+
+# net_value(): one value from the comparison, for the text
+net_value <- function(which_type, which_stat, column = "value", which_captures = "All captures") {
+  net_tests %>%
+    filter(type == which_type, stat == which_stat, captures == which_captures) %>%
+    pull({{ column }})}
+
+# Number of Swamp Sparrows captured in each net on each day
+net_day <- count(net_caps, date, net, name = "n_net")
+
+# One row per recapture, compared with the bird's previous capture
+recaps <-
+  net_caps %>%
+  # Row number in net_caps, so the shuffled net of each capture can be looked up below
+  mutate(row = row_number()) %>%
+  mutate(previous_net = lag(net),
+         previous_row = lag(row),
+         previous_date = lag(date),
+         previous_season = lag(season),
+         previous_age = lag(age_season),
+         previous_retired = as_date(lag(date_retired)),
+         .by = band) %>%
+  filter(!is.na(previous_net),
+         # The bird can't return to a net that has been retired
+         is.na(previous_retired) | date <= previous_retired) %>%
+  left_join(net_day, by = c("date", "previous_net" = "net")) %>%
+  left_join(count(net_caps, date, name = "n_day"), by = "date") %>%
+  mutate(
+    same_net = as.numeric(net == previous_net),
+    # Net use: proportion of that day's other Swamp Sparrows captured in the previous net
+    # +1 bird per net (12 nets), so the proportion is never 0
+    net_use = (coalesce(n_net, 0) - same_net + 1) / (n_day - 1 + 12),
+    # Logit scale, like the model
+    logit_net_use = qlogis(net_use),
+    # +1 = twice as many days
+    log_days = log2(as.numeric(date - previous_date)),
+    between = as.numeric(season != previous_season),
+    # Same names as in capture_pairs()
+    type = if_else(between == 1, "Between seasons", "Within a season"),
+    first_winter = as.numeric(previous_age == "First winter"),
+    wet = as.numeric(previous_net %in% wet_nets),
+    trees = as.numeric(previous_net %in% tree_nets))
+
+# Recaptures of birds of known age, for the models and the comparisons by age (as in swsp_aged)
+# The map of recaptures still uses every recapture
+recaps_aged <- filter(recaps, previous_age != "Unknown")
+
+# Candidate models
+# Random effects for bird and net were estimated as 0, so they are left out
+# All models use recaps_aged, so their AICs are comparable
+net_fits <-
+  list("Net use only" = same_net ~ logit_net_use,
+       "Net use + days between captures" = same_net ~ logit_net_use + log_days,
+       "Net use + between seasons" = same_net ~ logit_net_use + between,
+       "Net use + age" = same_net ~ logit_net_use + first_winter,
+       # A between-season recapture of a first-winter bird is its first return as an adult,
+       # so this model tests whether young birds settle at their previous net as often as adults return to theirs
+       "Net use + age × between seasons" = same_net ~ logit_net_use + first_winter * between,
+       "Net use + habitat" = same_net ~ logit_net_use + wet + trees) %>%
+  map(function(f) glm(f, family = binomial, data = recaps_aged))
+
+net_aic <-
+  tibble(model = names(net_fits),
+         parameters = map_dbl(net_fits, function(f) length(coef(f))),
+         AIC = map_dbl(net_fits, AIC)) %>%
+  mutate(dAIC = AIC - min(AIC)) %>%
+  arrange(dAIC)
+
+# Effect of age as an odds ratio (first winter vs. adult), with its 95% CI
+net_age_or <-
+  net_fits[["Net use + age"]] %>%
+  (function(f) exp(c(coef(f)[["first_winter"]],
+                     suppressMessages(confint(f))["first_winter", ])))()
+
+# Net fidelity by age
+# Names of the two measures, as they appear in the table
+same_net_stat <- "Recaptures in the same net (%)"
+distance_stat <- "Mean distance from the previous net (m)"
+
+# age_stats(): the two measures for each age
+# net_by_row = the net of every capture in the order of net_caps (observed or shuffled)
+# It is not called net, because recaps_aged already has a column with that name
+age_stats <- function(net_by_row) {
+  recaps_aged %>%
+    transmute(type,
+              age = previous_age,
+              d = net_dist[cbind(net_by_row[previous_row], net_by_row[row])]) %>%
+    summarise("{same_net_stat}" := mean(d == 0),
+              "{distance_stat}" := mean(d),
+              .by = c(type, age)) %>%
+    pivot_longer(-c(type, age), names_to = "stat")}
+
+# Number of recaptures behind each value
+age_n <- count(recaps_aged, type, age = previous_age)
+
+# Compare with nets shuffled among the birds captured on the same day, as in net_test()
+# Shuffling every bird together (not within each age) asks whether each age is more faithful than birds in general
+# These shuffles come after net_tests, so the results of net_tests are the same as before
+age_tests <-
+  map(seq_len(n_shuffles),
+      function(k) age_stats(net_caps$net[shuffle_nets(net_caps)])) %>%
+  list_rbind() %>%
+  # The middle 95% of the shuffles is the range expected by chance
+  summarise(chance = mean(value),
+            lo = quantile(value, 0.025),
+            hi = quantile(value, 0.975),
+            .by = c(type, age, stat)) %>%
+  left_join(age_stats(net_caps$net), by = c("type", "age", "stat")) %>%
+  left_join(age_n, by = c("type", "age"))
+
+# age_value(): one value from the comparison by age, for the text
+# which_stat can be part of the name of the measure, e.g. "same net"
+age_value <- function(which_type, which_age, which_stat, column = "value") {
+  age_tests %>%
+    filter(type == which_type, age == which_age, str_detect(stat, which_stat)) %>%
+    pull({{ column }})}
+```
+
+We estimated net fidelity to test whether birds that stayed at or returned to PANO used the same part of the site. We followed Hunter et al. (2022), who measured site fidelity of wintering Henslow's Sparrows as the maximum distance between a bird's capture locations. For each bird captured at least twice, we calculated the maximum distance between its nets separately for captures within a season and captures in different seasons. A distance of 0 m means that every capture was in the same net.
+
+Net numbers were not recorded for most captures before the `r first_net_season` season, so seasons before `r first_net_season` were excluded from this analysis. From `r first_net_season` onward, we also excluded captures with no net number (`r net_excluded[["No net number"]]`), captures at nets without coordinates (`r net_excluded[["No coordinates"]]`, net `r str_flatten_comma(no_coord_nets, " and ")`) and captures at nets that were not in use on that date, which are probably recording errors (`r net_excluded[["Net not in use"]]`). We assumed that no net was moved.
+
+Birds at PANO can only be captured at fixed nets, so distances are limited by the net layout: the nets used in this analysis are `r round(min(net_dist[net_dist > 0]))`-`r round(max(net_dist))` m apart. Hunter et al. (2022) recorded the location where each bird was flushed, so their distances are not directly comparable to ours.
+
+A bird can also be captured in the same net twice by chance, especially in a net that captures many birds. To account for this, we compared the distances to those expected by chance. We shuffled the nets among the Swamp Sparrows captured on the same day `r comma(n_shuffles)` times and recalculated the distances each time. This keeps the number of birds captured in each net on each day the same. We repeated the comparison with only captures during the wintering window.
+
+To determine what affects net fidelity, we modeled whether each recapture was in the same net as the bird's previous capture (binomial generalized linear model). To account for birds being captured in the same net by chance, all models include net use: the proportion of that day's other Swamp Sparrows that were captured in the bird's previous net. We compared 6 candidate models using AIC:
+
+- **Net use only:** No other predictors.
+- **+ Days between captures:** Birds may move farther from their previous net over time.
+- **+ Between seasons:** Fidelity differs when the previous capture was in an earlier season.
+- **+ Age:** Fidelity differs for birds that were in their first winter at the previous capture.
+- **+ Age × between seasons:** The effect of age differs when the previous capture was in an earlier season. A first-winter bird recaptured in a later season is returning as an adult for the first time.
+- **+ Habitat:** Fidelity differs when the previous net was in a wet area (nets `r str_flatten_comma(wet_nets, " and ")`) or close to trees (nets `r str_flatten_comma(tree_nets, " and ")`).
+
+### Age and wintering territories
+
+```{r range-size, include=FALSE}
+# Range size (σ) from a spatially explicit capture-recapture model
+# secr:: is written out instead of library(secr), so that secr's functions cannot replace others with the same name
+
+# Position of every net with coordinates, in metres
+# net_m only has the nets where Swamp Sparrows were captured, but the model also needs nets that were open and captured none
+# Names start with "net" so that nets are matched by name and can never be read as row numbers
+secr_xy <-
+  nets %>%
+  filter(!is.na(lat)) %>%
+  transmute(detector = str_c("net", net),
+            x = long * 111320 * cos(mean(lat) * pi / 180),
+            y = lat * 111320)
+
+# Hours each net was open on each date of the wintering window, from the per_net sheet
+# Per-net hours are used instead of the session's net-hours, so a net that was open for less time counts for less
+net_effort <-
+  read_excel(data_file, sheet = "per_net") %>%
+  mutate(date = as_date(datetime_open),
+         hours = as.numeric(difftime(datetime_closed, datetime_open, units = "hours"))) %>%
+  # Some nets were opened more than once in a day
+  summarise(hours = sum(hours), .by = c(date, net)) %>%
+  add_season() %>%
+  mutate(detector = str_c("net", net)) %>%
+  # Same seasons as the rest of the net fidelity analysis
+  filter(hours > 0,
+         season >= first_net_season,
+         between(dos, winter_start, winter_end),
+         detector %in% secr_xy$detector) %>%
+  # Occasion = the banding dates of that season's wintering window, numbered from 1
+  # Dates with no Swamp Sparrow captures are kept, because they show where birds were not captured
+  mutate(occasion = dense_rank(date), .by = season) %>%
+  arrange(season, occasion)
+
+# Captures of birds of known age during the wintering window
+secr_window <-
+  net_caps %>%
+  filter(between(dos, winter_start, winter_end),
+         age_season != "Unknown")
+
+# One row per capture, with the columns in the order make.capthist() needs:
+# session (season), bird, occasion, net, then predictors
+secr_caps <-
+  secr_window %>%
+  mutate(detector = str_c("net", net)) %>%
+  # Captures at a net that was not recorded as open that day are left out (counted in the Methods)
+  inner_join(select(net_effort, date, detector, occasion),
+             by = c("date", "detector")) %>%
+  transmute(season,
+            band,
+            occasion,
+            detector,
+            # 1 for first winter birds, 0 for adults (as in the CJS models)
+            first_winter = as.numeric(age_season == "First winter")) %>%
+  arrange(season) %>%
+  as.data.frame()
+
+# The nets of each season with their hours, because nets were added and retired
+# "multi" = a net can capture many birds, but a bird is captured in one net per day
+secr_traps <-
+  net_effort %>%
+  split(.$season) %>%
+  map(function(d) {
+    # Hours as a table with one row per net and one column per occasion (0 = not open)
+    effort <-
+      d %>%
+      select(detector, occasion, hours) %>%
+      pivot_wider(names_from = occasion,
+                  values_from = hours,
+                  values_fill = 0,
+                  names_sort = TRUE) %>%
+      column_to_rownames("detector") %>%
+      as.matrix()
+    tr <-
+      secr_xy %>%
+      filter(detector %in% rownames(effort)) %>%
+      column_to_rownames("detector") %>%
+      secr::read.traps(data = ., detector = "multi")
+    # Put the hours in the same order as the nets
+    secr::usage(tr) <- unname(effort[rownames(tr), , drop = FALSE])
+    tr})
+
+# Capture histories: one session per season
+secr_ch <- secr::make.capthist(
+  secr_caps,
+  secr_traps,
+  fmt = "trapID",
+  # Number of occasions in each season, including dates with no captures
+  noccasions = unname(map_int(secr_traps, function(tr) ncol(secr::usage(tr)))),
+  covnames = "first_winter")
+
+# Area where the centre of a bird's range could be: within 300 m of a net, as points 15 m apart
+# 300 m is several times σ, so birds from farther away would almost never be captured
+secr_mask <- secr::make.mask(secr::traps(secr_ch),
+                             buffer = 300,
+                             spacing = 15,
+                             type = "trapbuffer")
+
+# Candidate models
+# g0 = capture probability at the centre of a bird's range (per net and hour), σ = range size
+secr_mods <-
+  list("g0(constant) σ(constant)" = list(g0 ~ 1, sigma ~ 1),
+       "g0(constant) σ(age)" = list(g0 ~ 1, sigma ~ first_winter),
+       "g0(age) σ(age)" = list(g0 ~ first_winter, sigma ~ first_winter))
+
+# The models take a few minutes, so the results are saved and only run again when the data or models change
+# (same approach as the bootstrap)
+secr_file <- "swsp_fidelity_secr.rds"
+secr_key <- rlang::hash(list(secr_ch,
+                             map(secr_mods, function(m) map_chr(m, deparse))))
+if (!file.exists(secr_file) || readRDS(secr_file)$key != secr_key) {
+  secr_fits <- map(secr_mods, function(m) {
+    secr::secr.fit(secr_ch,
+                   model = m,
+                   mask = secr_mask,
+                   # Conditional likelihood: needed for a predictor for each bird (age)
+                   # It estimates g0 and σ without estimating density, which is not needed here
+                   CL = TRUE,
+                   trace = FALSE)})
+  saveRDS(list(key = secr_key, fits = secr_fits), secr_file)}
+secr_fits <- readRDS(secr_file)$fits
+
+# Compare the models
+# AIC is calculated here, in the same way as aic_table(), because the fits are a plain list
+secr_aic <-
+  tibble(model = names(secr_fits),
+         parameters = map_dbl(secr_fits, function(f) nrow(coef(f))),
+         AIC = map_dbl(secr_fits, function(f) -2 * as.numeric(logLik(f)) + 2 * nrow(coef(f)))) %>%
+  mutate(dAIC = AIC - min(AIC)) %>%
+  arrange(dAIC)
+
+# secr_exp(): one coefficient with its 95% CI, converted from the log scale
+# The coefficients are used instead of predict(), which repeats every estimate for each season
+secr_exp <- function(model, term) {
+  exp(unlist(coef(secr_fits[[model]])[term, c("beta", "lcl", "ucl")]))}
+
+# σ in metres, from the model without age
+secr_sigma <- secr_exp("g0(constant) σ(constant)", "sigma")
+# σ of first-winter birds divided by σ of adults (1 = no difference)
+secr_ratio <- secr_exp("g0(constant) σ(age)", "sigma.first_winter")
+
+# Number of birds captured in more than one net in each part of a season
+# Used to explain why the model is only fit to the wintering window
+multi_net_n <-
+  net_caps %>%
+  mutate(part = case_when(dos < winter_start ~ "fall",
+                          dos > winter_end ~ "spring",
+                          .default = "window")) %>%
+  summarise(nets = n_distinct(net), .by = c(band, season, part)) %>%
+  summarise(n = sum(nets > 1), .by = part) %>%
+  deframe()
+```
+
+There are few studies of net fidelity, so we adapted methods used for other taxa to compare first-winter birds with adults and to look for indicators of wintering territories.
+
+Age is defined in Data preparation. Recaptures of birds of unknown age (`r nrow(recaps) - nrow(recaps_aged)`) were excluded from the models above and from the comparisons below. In all comparisons, age is the age at the previous capture.
+
+We used two measures:
+
+- **Recapture network:** Following network methods from movement ecology (Jacoby and Freeman 2016), we treated the nets as the points of a network and the recaptures as the lines between them. For each age, we calculated the percentage of recaptures in the same net as the previous capture and the mean distance from the previous net, within a season and between seasons.
+- **Range size:** We fit a spatially explicit capture-recapture model (Borchers and Efford 2008) with the secr package (Efford 2025). The model treats the centre of each bird's range as unknown and estimates how quickly capture probability declines with distance from it (σ, in metres). About 95% of a bird's activity is within 2.45 × σ of the centre of its range. Each season's wintering window was one session, each banding date was one occasion, and the hours each net was open were its effort, so σ accounts for the net layout and for nets that were open for less time. We compared 3 candidate models using AIC: constant σ, σ that differs between ages, and capture probability at the centre of the range (g0) and σ that both differ between ages. Captures at a net that was not recorded as open that day (`r nrow(secr_window) - nrow(secr_caps)` of `r nrow(secr_window)`) were excluded. Brown et al. (2000) used radio-telemetry to show that wintering Hermit Thrushes defended small territories. Captures at fixed nets cannot show whether a range is defended, so σ is an indicator of a territory and not a measurement of one.
+
+We compared the recapture network with that expected by chance using the same shuffle as above (nets shuffled among the Swamp Sparrows captured on the same day).
+
+We only fit the range size model to the wintering window. The model assumes that no birds arrive or leave during a session, and the persistence models show that this is not true in fall and spring. There were also too few birds captured in more than one net outside the window (`r multi_net_n[["fall"]]` in fall and `r multi_net_n[["spring"]]` in spring, compared with `r multi_net_n[["window"]]` during the window).
+
+We did not use an open-population version of this model (openCR package; Efford 2023), which estimates persistence and range size together. It would replace the CJS models instead of adding to them. Its adjustment for transients is simpler than the time-since-marking models used here, and it does not provide bootstrap CIs, which φ and τ need because φ₂₊ was close to 100% for part of the season.
+
+# Results
+
+## Captures and capture rates
+
+PANO has had `r comma(nrow(swsp))` Swamp Sparrow captures (including recaptures) of `r comma(n_distinct(swsp$band))` individuals (Figure \@ref(fig:captures)).
+
+```{r captures, fig.cap="Swamp Sparrow captures by type. September 15 to May 31, October 2007 to December 2026."}
+swsp %>%
+  count(capture_type) %>%
+  ggplot(aes(capture_type, n, fill = capture_type)) +
+  geom_col(width = 0.7) +
+  # Number of captures above each bar
+  geom_text(aes(label = n), vjust = -0.4) +
+  scale_fill_manual(values = type_colours, guide = "none") +
+  # Start bars at 0 and leave room for the numbers
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(x = NULL,
+       y = "No. of Swamp Sparrow captures",
+       title = "Swamp Sparrow captures by type")
+```
+
+Capture rates of newly banded birds were highest in October and November, with a second, smaller increase in March and April (Figure \@ref(fig:capture-rate-type)). Birds returning from an earlier season were captured from mid-October to late April.
+
+```{r capture-rate-type, fig.cap="Capture rate by type in each two-week period. September 15 to May 31, October 2007 to December 2026."}
+session_counts %>%
+  # Captures per 100 net-hours in each period, all seasons together
+  summarise(rate = 100 * sum(n) / sum(net_hours),
+            .by = c(period, capture_type)) %>%
+  ggplot(aes(
+    # x = middle of the period
+    (period - 0.5) * 14,
+    rate,
+    fill = capture_type)) +
+  # Bars fill 90% of each two-week period
+  geom_col(width = 14 * 0.9) +
+  scale_fill_manual(values = type_colours, name = NULL) +
+  # Leave out late September
+  scale_x_period(first = 2) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(x = "Two-week period",
+       y = "Swamp Sparrows per 100 net-hours",
+       title = "Capture rate through the season",
+       subtitle = "All seasons combined") +
+  theme(legend.position = "bottom")
+```
+
+The percentage of captures that were within-season recaptures was low in October and November, increased through December and stayed at roughly 25-45% from January onward, with only a slight dip in March (Figure \@ref(fig:recapture-rate-binned)).
+
+```{r recapture-rate-binned, fig.cap="Percentage of captures that were within-season recaptures, with 95% CI. Grey numbers are total Swamp Sparrow captures in the period (all seasons)."}
+session_counts %>%
+  summarise(recap = sum(n_repeat),
+            total = sum(n),
+            .by = period) %>%
+  # CI is meaningless below 5 SWSP
+  filter(total >= 5) %>%
+  # Add the percentage of recaptures (p) and its 95% CI (lo, hi)
+  add_binom_ci(recap, total) %>%
+  ggplot(aes((period - 0.5) * 14, p)) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), colour = "#1F618D") +
+  geom_line(colour = "#1F618D") +
+  # Total captures, just above each CI
+  geom_text(aes(y = hi + 0.04, label = total),
+            size = 2.6,
+            colour = "grey40") +
+  scale_x_period() +
+  scale_y_continuous(labels = percent,
+                     limits = c(0, 1),
+                     expand = c(0, 0)) +
+  labs(x = "Two-week period",
+       y = "% of captures that are\nwithin-season recaptures",
+       title = "Birds already captured in the same season",
+       subtitle = "All seasons combined. Bars = 95% CI. Numbers = total captures in the period")
+```
+
+Capture rate varied widely among seasons (`r sprintf("%.1f-%.1f", min(season_rates$rate), max(season_rates$rate))` Swamp Sparrows per 100 net-hours), with no clear linear trend. The estimated change was `r sprintf("%+.2f per season (95%% CI %.2f to %.2f)", season_trends$change[1], season_trends$lo[1], season_trends$hi[1])`, or `r sprintf("%+.2f (%.2f to %.2f)", season_trends$change[2], season_trends$lo[2], season_trends$hi[2])` without 2007, the first season (Figure \@ref(fig:season-rates-fig), Table \@ref(tab:season-rates)).
+
+```{r season-rates-fig, fig.cap=str_c("Swamp Sparrow capture rate by season. Numbers are Swamp Sparrows per 100 net-hours. Line = linear trend with 95% CI.", if (!all(season_rates$complete)) " Open point = season still in progress")}
+season_rates %>%
+  ggplot(aes(season, rate)) +
+  # Linear trend, all seasons
+  geom_smooth(method = "lm",
+              formula = y ~ x,
+              colour = "grey30",
+              linewidth = 0.6) +
+  # Open point = season still in progress
+  geom_point(aes(shape = complete),
+             colour = "#1F618D",
+             fill = "white",
+             size = 2.5) +
+  # Capture rate above each point
+  geom_text(aes(label = number(rate, accuracy = 0.1),
+                # First label sits right of the axis so it isn't cut off
+                hjust = if_else(season == min(season), -0.1, 0.5)),
+            vjust = -1,
+            size = 3,
+            colour = "grey20") +
+  scale_shape_manual(values = c(`TRUE` = 19, `FALSE` = 21), guide = "none") +
+  # Label every season and start the axis at 2007
+  scale_x_continuous(breaks = season_rates$season,
+                     minor_breaks = NULL,
+                     expand = expansion(mult = c(0, 0.03))) +
+  # Keep the 2007 point whole
+  coord_cartesian(clip = "off") +
+  scale_y_continuous(limits = c(0, NA),
+                     expand = expansion(mult = c(0, 0.08))) +
+  labs(x = "Season (fall year)",
+       y = "Swamp Sparrows per 100 net-hours",
+       title = "Capture rate by season",
+       # The second part only shows while a season is still in progress
+       subtitle = str_c("Line = linear trend with 95% CI",
+                        if (!all(season_rates$complete)) ". Open point = season still in progress")) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r season-rates}
+season_trends %>%
+  # Rename the columns and round the numbers for the table
+  # %+.2f = two decimals, with a + or - sign
+  transmute(Seasons = seasons,
+            `No. of seasons` = n,
+            `Change per season` = sprintf("%+.2f", change),
+            `95% CI` = sprintf("%.2f to %.2f", lo, hi),
+            p = sprintf("%.3f", p),
+            `R²` = sprintf("%.2f", r2)) %>%
+  # Left-align the first column and centre the rest
+  knitr::kable(align = "lccccc",
+               caption = "Linear trend in capture rate (Swamp Sparrows per 100 net-hours per season), with and without the first season (2007).")
+```
+
+<!-- Numbers below update when knitted. Recheck the wording against the table when new data are added. -->
+We fit the trend with and without 2007 to check whether the first season had a large influence on the result. The capture rate in 2007 (`r sprintf("%.1f", rate_2007)` Swamp Sparrows per 100 net-hours) was the lowest of any season, and a low value at the start of a time series can make an increase look steeper. Sessions in 2007 also started later, on average `r sprintf("%.1f", start_2007)` hours after sunrise, when fewer Swamp Sparrows are captured. Without 2007, the estimated increase was smaller (`r sprintf("%+.2f", season_trends$change[2])` instead of `r sprintf("%+.2f", season_trends$change[1])` per season). The 95% CI included zero in both models, so there was no clear trend either way.
+
+## Capture probability
+
+<!-- Numbers below update when knitted. Recheck the wording against the AIC table when new data are added. -->
+The simplest of the best-supported models included net-hours until 2 hours after sunrise, temperature and humidity. This model had a better fit than net-hours until 2 hours after sunrise alone (ΔAIC = `r sprintf("%.1f", daic_vs_main("p(net-hours until 2 h after sunrise)"))`), with only temperature added (ΔAIC = `r sprintf("%.1f", daic_vs_main("p(net-hours until 2 h after sunrise + temp)"))`) or with only humidity added (ΔAIC = `r sprintf("%.1f", daic_vs_main("p(net-hours until 2 h after sunrise + humidity)"))`; Table \@ref(tab:detection-aic)). Therefore, we used all three for p in the persistence models.
+
+Net-hours until 2 hours after sunrise predicted captures better than total net-hours (ΔAIC = `r sprintf("%.1f", daic_vs_main("p(total net-hours + temp + humidity)"))` with temperature and humidity in both models). At the median number of these net-hours and median humidity, capture probability rose from about `r round(100 * p_at(temp = 1)$est)`% at 1°C to `r round(100 * p_at(temp = 13)$est)`% at 13°C (Figure \@ref(fig:detection-temp)). The apparent decline at warmer temperatures is uncertain.
+
+Capture probability also increased with humidity (odds ratio `r odds_ratio("p(net-hours until 2 h after sunrise + temp + humidity)", "humid10")` per 10 percentage points). At 10°C (50°F), it rose from about `r round(100 * p_at(humidity = 50)$est)`% at 50% humidity to `r round(100 * p_at(humidity = 90)$est)`% at 90% humidity (Figure \@ref(fig:detection-humidity)).
+
+Temperature and humidity do not appear to be only proxies for time of year, because adding date did not improve the model. Cloud cover did not have a clear effect when temperature and humidity were included (odds ratio `r odds_ratio("p(net-hours until 2 h after sunrise + temp + humidity + cloud)", "cloud1")`).
+
+There was no clear support for an effect of wind or age on capture probability.
+
+```{r detection-aic}
+knitr::kable(det_aic,
+             # Decimal places for each column
+             digits = c(0, 0, 1, 1),
+             col.names = c("Model", "No. of parameters", "AIC", "ΔAIC"),
+             caption = "Candidate models for capture probability (p). All use the same model for φ (TSM × season-date). ΔAIC = difference in AIC from the best-supported model.")
+```
+
+```{r detection-temp, fig.cap="Capture probability (p) vs. temperature, at median net-hours until 2 hours after sunrise and median humidity. Band = 95% CI. Ticks = mean temperature of each sampled two-week period"}
+# Capture probability at 100 temperatures, from the coldest to the warmest period
+p_at(temp = seq(min(temp_dat$temp), max(temp_dat$temp), length.out = 100)) %>%
+  ggplot(aes(temp, est)) +
+  # 95% CI
+  geom_ribbon(aes(ymin = lo, ymax = hi),
+              fill = "#1F618D",
+              alpha = 0.18) +
+  geom_line(colour = "#1F618D", linewidth = 1) +
+  # Ticks along the bottom = temperatures of the sampled periods
+  geom_rug(data = temp_dat,
+           aes(x = temp),
+           sides = "b",
+           alpha = 0.3,
+           inherit.aes = FALSE) +
+  scale_y_continuous(labels = percent,
+                     limits = c(0, 1),
+                     expand = c(0, 0)) +
+  # Start at 0 unless a period is below 0°C
+  scale_x_continuous(limits = c(min(0, temp_dat$temp), NA),
+                     # Label every 2°C
+                     breaks = breaks_width(2),
+                     expand = expansion(mult = c(0, 0.02))) +
+  labs(x = "Mean temperature in the two-week period (°C)",
+       y = "Capture probability (p)",
+       title = "Capture probability vs. temperature",
+       subtitle = "At median net-hours until 2 hours after sunrise and median humidity\nBand = 95% CI. Ticks = mean temperature of each sampled two-week period")
+```
+
+```{r detection-humidity, fig.cap="Capture probability (p) vs. relative humidity, at 10°C (50°F) and median net-hours until 2 hours after sunrise. Band = 95% CI. Ticks = mean humidity of each sampled two-week period"}
+# Capture probability at 100 humidities, from the driest to the most humid period
+p_at(humidity = seq(min(temp_dat$humidity), max(temp_dat$humidity), length.out = 100)) %>%
+  ggplot(aes(humidity, est)) +
+  # 95% CI
+  geom_ribbon(aes(ymin = lo, ymax = hi),
+              fill = "#1F618D",
+              alpha = 0.18) +
+  geom_line(colour = "#1F618D", linewidth = 1) +
+  # Ticks along the bottom = humidity of the sampled periods
+  geom_rug(data = temp_dat,
+           aes(x = humidity),
+           sides = "b",
+           alpha = 0.3,
+           inherit.aes = FALSE) +
+  scale_y_continuous(labels = percent,
+                     limits = c(0, 1),
+                     expand = c(0, 0)) +
+  # Label every 10%
+  scale_x_continuous(breaks = breaks_width(10),
+                     expand = expansion(mult = 0.02)) +
+  labs(x = "Mean relative humidity in the two-week period (%)",
+       y = "Capture probability (p)",
+       title = "Capture probability vs. humidity",
+       subtitle = "At 10°C (50°F) and median net-hours until 2 hours after sunrise\nBand = 95% CI. Ticks = mean humidity of each sampled two-week period")
+```
+
+Capture probability increased with net-hours until 2 hours after sunrise (Figure \@ref(fig:nethr-p-curve)).
+
+```{r nethr-p-curve, fig.cap="Capture probability (p) vs. net-hours until 2 hours after sunrise at 10°C (50°F) and median humidity. Ticks = net-hours in each sampled two-week period"}
+period_covs %>%
+  # 100 evenly spaced values, from the fewest to the most net-hours
+  reframe(early_hrs = seq(min(early_hrs), max(early_hrs), length.out = 100)) %>%
+  # temp10 = 0 is 10°C
+  mutate(log_early_hrs = log(early_hrs + 1),
+         temp10 = 0,
+         humid10 = (median(temp_dat$humidity) - 75) / 10) %>%
+  # Capture probability from the best model, converted to a probability 0-1
+  mutate(est = plogis(
+    model.matrix(p_main, .) %*% fits[[best]]$results$beta$p)[, 1]) %>%
+  ggplot(aes(early_hrs, est)) +
+  geom_line(linewidth = 1, colour = "grey30") +
+  # Ticks along the bottom = net-hours of the sampled periods
+  geom_rug(data = period_covs,
+           sides = "b",
+           alpha = 0.3,
+           inherit.aes = FALSE,
+           aes(x = early_hrs)) +
+  scale_y_continuous(labels = percent,
+                     limits = c(0, 1),
+                     expand = c(0, 0)) +
+  scale_x_continuous(limits = c(0, NA),
+                     expand = expansion(mult = c(0, 0.02))) +
+  labs(x = "Net-hours until 2 hours after sunrise",
+       y = "Capture probability (p)",
+       title = "Capture probability vs. net-hours early in the morning",
+       subtitle = "At 10°C (50°F) and median humidity. Ticks = net-hours in each sampled two-week period")
+```
+
+## Transients and persistence
+
+The best-supported model had a proportion of transients that changed with first-capture date (Table \@ref(tab:within-season-aic)). Models with no transients or a constant proportion of transients were poorly supported, and adding age did not improve the model.
+
+```{r within-season-aic}
+# Compare the models
+# If any TSM model beats model 1 "φ(season-date)" by more than ~2, transients are present
+# If "TSM × season-date" beats "TSM + season-date", proportion of transients changes through the season
+# Age model within ~2 AIC of the model without age = no clear age difference
+aic_table(fits) %>%
+  # Decimal places for each column
+  knitr::kable(digits = c(0, 0, 1, 1),
+               col.names = c("Model", "No. of parameters", "AIC", "ΔAIC"),
+               caption = "Candidate models for persistence (φ). TSM = time since marking (first interval vs. later intervals). ΔAIC = difference in AIC from the best-supported model.")
+```
+
+Estimated persistence of residents (φ₂₊) was high from mid-January through February (≥`r floor(100 * min(winter_phi$est))`%, lower 95% limits `r round(100 * min(winter_phi$lo))`-`r round(100 * max(winter_phi$lo))`%) and dropped sharply after mid-April (Figure \@ref(fig:phi-curve)).
+
+```{r phi-curve, fig.cap="Persistence (φ) of newly captured birds and residents: the chance of still being present in the next two-week period. Bands = 95% CI. Before Dec 8, there were too few resident recaptures for a reliable resident estimate. December estimates were sensitive to the start date of the two-week periods and should not be interpreted as exact values. The start of the wintering window is approximate, because τ is uncertain in November."}
+phi %>%
+  mutate(
+    # Lower and upper 95% confidence limits: the middle 95% of the resamples
+    lo = map_dbl(draws, quantile, 0.025),
+    hi = map_dbl(draws, quantile, 0.975),
+    # Names for the legend
+    curve = if_else(tsm == "first",
+                    "Newly captured birds (first capture this season)",
+                    "Residents (already captured this season)") %>%
+      # Legend order
+      fct_relevel("Residents (already captured this season)")) %>%
+  ggplot(aes(mid,
+             est,
+             colour = curve,
+             fill = curve,
+             group = curve)) +
+  # 95% CI
+  geom_ribbon(aes(ymin = lo, ymax = hi),
+              alpha = 0.18,
+              colour = NA) +
+  geom_line(linewidth = 1) +
+  # Mark where the resident estimate becomes usable (Dec 8 = day 84)
+  geom_vline(xintercept = 84, linetype = 3, colour = "grey30") +
+  annotate("text",
+           x = 82,
+           y = 0.08,
+           label = "Before Dec 8: too few recaptures\nto estimate residents reliably",
+           hjust = 1,
+           size = 3,
+           colour = "grey20") +
+  # Use the same colours for the lines and bands
+  scale_colour_manual(values = c("#1F618D", "#D68910"),
+                      aesthetics = c("colour", "fill"),
+                      name = NULL) +
+  scale_x_period() +
+  scale_y_continuous(labels = percent) +
+  # Show 0 to 100%
+  # clip = "off" keeps the line at 100% from being cut off
+  coord_cartesian(ylim = c(0, 1), expand = FALSE, clip = "off") +
+  labs(x = "Two-week period",
+       y = "Persistence (φ): chance of being\npresent in the next period",
+       title = "Persistence of newly captured birds and residents",
+       subtitle = "Bands = 95% CI") +
+  # Stack the legend in one column
+  guides(colour = guide_legend(ncol = 1),
+         fill = guide_legend(ncol = 1)) +
+  theme(legend.position = "top")
+```
+
+The estimated proportion of transients (τ) was about `r tau_text(4)` in late October to early November, compared with about `r tau_text(8)` in late December (Figure \@ref(fig:tau-curve)).
+
+```{r tau-curve, fig.cap="Estimated proportion of newly captured birds that are transients (τ). Solid = τ (Oct 27–Apr 12 only, 95% CI). Dashed = maximum possible τ (1 – φ₁). Dotted = 50%."}
+tau %>%
+  # Periods starting Oct 27 to Mar 30: where tau is interpretable
+  filter(between(Time_n, 4, 15)) %>%
+  ggplot(aes(mid, tau)) +
+  # 95% CI, kept between 0 and 100%
+  geom_ribbon(aes(ymin = pmax(lo, 0), ymax = pmin(hi, 1)),
+              fill = "#922B21",
+              alpha = 0.18) +
+  geom_line(aes(colour = "Estimated τ (band = 95% CI)",
+                linetype = "Estimated τ (band = 95% CI)"),
+            linewidth = 1) +
+  # Dashed line: maximum possible tau, all periods
+  geom_line(data = tau,
+            aes(y = bound,
+                colour = "Maximum possible τ (no residents left or died)",
+                linetype = "Maximum possible τ (no residents left or died)")) +
+  scale_colour_manual(values = c("#922B21", "grey30"), name = NULL) +
+  scale_linetype_manual(values = c(1, 2), name = NULL) +
+  # Dotted line at 50%
+  geom_hline(yintercept = 0.5,
+             linetype = 3,
+             colour = "grey50") +
+  scale_x_period() +
+  scale_y_continuous(labels = percent) +
+  coord_cartesian(ylim = c(0, 1), expand = FALSE) +
+  labs(x = "Two-week period of first capture this season",
+       y = "% of newly captured birds\nthat are transients (τ)",
+       title = "Proportion of newly captured birds that are transients") +
+  theme(legend.position = "top")
+```
+
+The seasonal pattern in τ was robust to the start date of the two-week periods: a constant proportion of transients was poorly supported for all six start dates tested (ΔAIC `r sprintf("%.0f-%.0f", min(shift_check$dAIC_constant), max(shift_check$dAIC_constant))`). Estimated τ declined from `r shift_range(3)` in late October to a December minimum, then increased to `r shift_range(14)` by late March. December estimates were sensitive to the start date.
+
+## Wintering window and known residents
+
+We inferred a wintering window of `r format(ymd("2001-09-15") + winter_start, "%B %d")` to `r format(ymd("2001-09-15") + winter_end, "%B %d")`. Most Swamp Sparrows were captured during this window (Figure \@ref(fig:known-residents)), and many of them were recaptured 14+ days later. Another `r fall_spring_n` birds were captured in both fall and spring of the same season, but not during the window.
+
+In the figure, you may hover over a point to see the bird's band number and capture details, or click it to keep that bird's row highlighted. 'Days between 1st & last capture' is the time between a bird's first and last captures that season. It is a minimum value, as the bird could have been present before and/or after those dates.
+
+```{r known-residents, fig.cap=str_c("Every Swamp Sparrow capture, with one row per bird per season, ordered by first capture. Dark points = known residents. Pale points = newly banded birds that were not known residents. Lines join captures of the same bird in a season, and are dashed where captures were more than 100 days apart (not proof the bird stayed throughout). Pale lines = newly banded birds captured again within 14 days, too soon to count as residents. Shaded = wintering window (", dos_label(winter_start), " to ", dos_label(winter_end), ").")}
+residents_plot <-
+  swsp %>%
+  left_join(bird_seasons, by = c("band", "season")) %>%
+  arrange(band, date) %>%
+  mutate(
+    # This bird's next capture that season
+    next_dos = lead(dos),
+    # Which panel the bird goes in
+    evidence = case_when(
+      any(between(dos, winter_start, winter_end)) ~ "Captured in\nwintering window",
+      any(dos < winter_start) & any(dos > winter_end) ~ "Fall and spring",
+      any(dos < winter_start) ~ "Fall only",
+      .default = "Spring only"),
+    .by = c(band, season)) %>%
+  mutate(
+    group = if_else(resident,
+                    "Known resident",
+                    "Newly banded, not a known resident"),
+    # Panel order
+    evidence = fct_relevel(evidence,
+                           "Captured in\nwintering window",
+                           "Fall and spring"),
+    # Type of capture
+    this_capture = case_when(
+      repeat_capture ~ "Recaptured (already captured this season)",
+      returning ~ "Recaptured (banded in an earlier season)",
+      .default = "Newly banded"),
+    # Text shown when hovering over a point
+    tooltip = str_c(
+      "<b>Band ", band, "</b>",
+      "<br>This capture: ", format(date, "%b %d, %Y"),
+      "<br>", this_capture,
+      "<br>First capture this season: ", format(first_date, "%b %d, %Y"),
+      "<br>Last capture this season: ", format(last_date, "%b %d, %Y"),
+      "<br>Days between 1st & last capture: ",
+      if_else(n_caught == 1, "NA", str_c(" ", stay)))) %>%
+  # Order birds by first capture, then last capture
+  arrange(first_dos, last_dos, band, season, dos) %>%
+  # Give each bird-season its own row within its panel
+  mutate(row = consecutive_id(band, season),
+         .by = evidence) %>%
+  # Draw residents last, so pale dots don't cover them
+  arrange(resident) %>%
+  ggplot(aes(dos,
+             row,
+             # Highlight all captures of one bird-season together
+             data_id = str_c(band, "_", season))) +
+  # Shade the wintering window
+  annotate("rect",
+           xmin = winter_start,
+           xmax = winter_end + 1,
+           ymin = -Inf,
+           ymax = Inf,
+           fill = "grey92") +
+  # Lines from each capture of a known resident to its next capture that season
+  # Dashed = more than 100 days between captures
+  geom_segment_interactive(
+    aes(xend = next_dos,
+        yend = row,
+        linetype = if_else(next_dos - dos <= 100,
+                           "Captured again within 100 days",
+                           "Captured again after more than 100 days")),
+    colour = "#D68910",
+    linewidth = 0.5,
+    data = function(d) filter(d, resident, !is.na(next_dos))) +
+  # Paler lines for all other birds (always less than 14 days)
+  geom_segment_interactive(
+    aes(xend = next_dos, yend = row),
+    colour = "#F0CFA0",
+    linewidth = 0.5,
+    data = function(d) filter(d, !resident, !is.na(next_dos))) +
+  scale_linetype_manual(
+    values = c("Captured again within 100 days" = "solid",
+               "Captured again after more than 100 days" = "22"),
+    # Legend order
+    breaks = c("Captured again within 100 days",
+               "Captured again after more than 100 days"),
+    name = NULL) +
+  # One dot per capture
+  geom_point_interactive(aes(colour = group, tooltip = tooltip), size = 0.7) +
+  # One panel per group, with height set by the number of birds
+  facet_grid(rows = vars(evidence),
+             scales = "free_y",
+             space = "free_y") +
+  scale_colour_manual(
+    values = c("Known resident" = "#1F618D",
+               "Newly banded, not a known resident" = "#A9C6DB"),
+    name = NULL) +
+  # Make the legend dots bigger
+  guides(colour = guide_legend(override.aes = list(size = 2.5))) +
+  scale_x_season() +
+  # Hide row numbers and leave room for short panel labels
+  scale_y_continuous(breaks = NULL, expand = expansion(add = 12)) +
+  labs(x = "Date",
+       y = "Each Swamp Sparrow banded at PANO",
+       title = "Capture dates of each Swamp Sparrow",
+       subtitle = str_c("Dots = captures. Shaded = wintering window (",
+                        dos_label(winter_start), " to ", dos_label(winter_end), ")")) +
+  # Turn the panel labels to read across
+  theme(strip.text.y = element_text(angle = 0),
+        legend.position = "top",
+        # Stack the two legends
+        legend.box = "vertical")
+
+# Make the figure interactive
+# The toolbar (top right) has zoom buttons, which help where rows are packed together
+girafe(
+  ggobj = residents_plot,
+  width_svg = 9,
+  height_svg = 14,
+  options = list(
+    # Hover = details and the bird's whole row in red
+    opts_hover(css = girafe_css("stroke:#C0392B;",
+                                point = "fill:#C0392B;stroke:#C0392B;r:3pt;")),
+    # Click = keeps the row red (click again to clear)
+    opts_selection(type = "single",
+                   # FALSE = clicking works in knitted HTML
+                   only_shiny = FALSE,
+                   css = girafe_css("stroke:#C0392B;",
+                                    point = "fill:#C0392B;stroke:#C0392B;r:3pt;")),
+    opts_tooltip(css = "background:white;color:black;border:1px solid grey;border-radius:4px;padding:6px;font-family:sans-serif;font-size:12px;"),
+    # Zoom up to 10 times
+    opts_zoom(min = 1, max = 10)))
+```
+
+## Return between seasons
+
+<!-- Numbers below update when knitted. Recheck the wording against the AIC tables when new data are added. -->
+Of the `r comma(between_n$all[["birds"]])` Swamp Sparrows included, `r between_n$all[["returned"]]` were captured again in a later season (Figure \@ref(fig:returning-birds)).
+
+In the figure, you may hover over a point to see the bird's band number and capture dates that season, or click it to keep that bird's row highlighted.
+
+```{r returning-birds, fig.cap="Swamp Sparrows captured in more than one season, with one row per bird. Points = seasons the bird was captured. Lines are dashed where the bird was not captured for one or more seasons in between."}
+returning_plot <-
+  swsp %>%
+  filter(!any(died), .by = band) %>%
+  arrange(date) %>%
+  # One row per bird-season
+  summarise(dates = str_c(format(date, "%b %d, %Y"), collapse = "<br>"),
+            .by = c(band, season)) %>%
+  # Keep birds captured in more than one season
+  filter(n() > 1, .by = band) %>%
+  mutate(
+    first_season = min(season),
+    last_season = max(season),
+    # The next season this bird was captured
+    next_season = lead(season),
+    capture = if_else(season == first_season,
+                      "First season",
+                      "Returned"),
+    # Text shown when hovering over a point
+    tooltip = str_c("<b>Band ", band, "</b>",
+                    "<br>", season, " season, captured:<br>", dates),
+    .by = band) %>%
+  # Order birds by first season, then last season
+  arrange(first_season, last_season, band, season) %>%
+  # Give each bird its own row
+  mutate(row = consecutive_id(band)) %>%
+  ggplot(aes(season, row, data_id = band)) +
+  # Lines from each season to the next season the bird was captured
+  # Dashed = not captured for one or more seasons in between
+  geom_segment_interactive(
+    aes(xend = next_season,
+        yend = row,
+        linetype = if_else(next_season - season == 1,
+                           "Captured the next season",
+                           "Not captured for 1+ seasons in between")),
+    colour = "#D68910",
+    linewidth = 0.5,
+    data = function(d) filter(d, !is.na(next_season))) +
+  scale_linetype_manual(
+    values = c("Captured the next season" = "solid",
+               "Not captured for 1+ seasons in between" = "22"),
+    name = NULL) +
+  # One dot per season
+  geom_point_interactive(aes(colour = capture, tooltip = tooltip), size = 1.5) +
+  scale_colour_manual(
+    values = c("First season" = "#A9C6DB",
+               "Returned" = "#1F618D"),
+    name = NULL) +
+  # Make the legend dots bigger
+  guides(colour = guide_legend(override.aes = list(size = 2.5))) +
+  # Label every season, from the first season of banding to the latest
+  scale_x_continuous(limits = range(swsp$season),
+                     breaks = min(swsp$season):max(swsp$season)) +
+  # Hide row numbers
+  scale_y_continuous(breaks = NULL, expand = expansion(add = 2)) +
+  labs(x = "Season (fall year)",
+       y = "Each Swamp Sparrow captured in more than one season",
+       title = "Swamp Sparrows that returned to PANO",
+       subtitle = "Dots = seasons the bird was captured") +
+  theme(legend.position = "top",
+        # Stack the two legends
+        legend.box = "vertical",
+        panel.grid.minor = element_blank())
+
+# Make the figure interactive, with the same settings as the figure of known residents
+girafe(
+  ggobj = returning_plot,
+  width_svg = 9,
+  height_svg = 10,
+  options = list(
+    # Hover = details and the bird's whole row in red
+    opts_hover(css = girafe_css("stroke:#C0392B;",
+                                point = "fill:#C0392B;stroke:#C0392B;r:3pt;")),
+    # Click = keeps the row red (click again to clear)
+    opts_selection(type = "single",
+                   # FALSE = clicking works in knitted HTML
+                   only_shiny = FALSE,
+                   css = girafe_css("stroke:#C0392B;",
+                                    point = "fill:#C0392B;stroke:#C0392B;r:3pt;")),
+    opts_tooltip(css = "background:white;color:black;border:1px solid grey;border-radius:4px;padding:6px;font-family:sans-serif;font-size:12px;"),
+    # Zoom up to 10 times
+    opts_zoom(min = 1, max = 10)))
+```
+
+One return rate for all seasons was poorly supported (ΔAIC = `r sprintf("%.1f", daic_between("φ(constant)", "φ(TSM + φ₁ date + φ₁ stay)"))`; Table \@ref(tab:between-season-aic)). The estimated return rate was `r rate_text("first")` after a bird's first season (φ₁), compared with `r rate_text("later")` after later seasons (φ₂₊).
+
+```{r between-season-aic}
+# Compare the models
+# If the models with TSM beat "φ(constant)" by more than ~2, return is different after the first season
+aic_table(between_fits) %>%
+  # Decimal places for each column
+  knitr::kable(digits = c(0, 0, 1, 1),
+               col.names = c("Model", "No. of parameters", "AIC", "ΔAIC"),
+               caption = "Candidate models for return rate between seasons (φ). TSM = time since marking (first interval vs. later intervals). Date = first-capture date in the bird's first season. Stay = captured again at least 14 days later in its first season. φ₁ = the predictor only affects return after the first season. All use constant p. ΔAIC = difference in AIC from the best-supported model.")
+```
+
+The best-supported model had a φ₁ that changed with first-capture date and length of stay (Figure \@ref(fig:return-date)). Birds first captured later in the season were more likely to return (odds ratio `r between_or("i_first:first_date30")` per 30 days). Birds captured again at least 14 days later in their first season were also more likely to return (odds ratio `r between_or("i_first:stayed")`). There was no clear support for an effect of age on φ₁, or of first-capture date on φ₂₊ (ΔAIC = `r sprintf("%.1f", daic_between("φ(TSM × date)", "φ(TSM + φ₁ date)"))` when added to the model with first-capture date on φ₁).
+
+```{r return-date, fig.cap="Return rate (φ) vs. first-capture date in the bird's first season. Bands = 95% CI. Return after later seasons (φ₂₊) does not change with first-capture date in this model. The line for birds captured again ends at the latest first-capture date of these birds. Shaded = wintering window."}
+between_birds <- between_all$proc$data
+
+# One row per day and group
+expand_grid(first_dos = min(between_birds$first_dos):max(between_birds$first_dos),
+            group = c("After later seasons",
+                      "After first season: captured again 14+ days later that season",
+                      "After first season: not captured again 14+ days later")) %>%
+  mutate(
+    tsm = factor(if_else(group == "After later seasons", "later", "first")),
+    i_first = as.numeric(tsm == "first"),
+    stayed = as.numeric(str_detect(group, ": captured again")),
+    # Same units as in between_data()
+    first_date30 = (first_dos - 100) / 30,
+    # Legend order
+    group = fct_inorder(group)) %>%
+  # Only show dates when these birds were first captured
+  filter(stayed == 0 | first_dos <= max(between_birds$first_dos[between_birds$stayed == 1])) %>%
+  (function(grid) return_rate(between_fits[["φ(TSM + φ₁ date + φ₁ stay)"]],
+                              between_mods[["φ(TSM + φ₁ date + φ₁ stay)"]],
+                              grid))() %>%
+  ggplot(aes(first_dos, est, colour = group, fill = group)) +
+  # Shade the wintering window
+  annotate("rect",
+           xmin = winter_start,
+           xmax = winter_end + 1,
+           ymin = -Inf,
+           ymax = Inf,
+           fill = "grey92") +
+  # 95% CI
+  geom_ribbon(aes(ymin = lo, ymax = hi),
+              alpha = 0.18,
+              colour = NA) +
+  geom_line(linewidth = 1) +
+  # Use the same colours for the lines and bands
+  scale_colour_manual(values = c("#1F618D", "#D68910", "#922B21"),
+                      aesthetics = c("colour", "fill"),
+                      name = NULL) +
+  scale_x_season() +
+  scale_y_continuous(labels = percent) +
+  coord_cartesian(ylim = c(0, 1), expand = FALSE) +
+  labs(x = "First-capture date in the bird's first season",
+       y = "Return rate (φ): chance of\nreturning the next season",
+       title = "Return rate by first-capture date",
+       subtitle = str_c("Bands = 95% CI. Shaded = wintering window (",
+                        dos_label(winter_start), " to ", dos_label(winter_end), ")")) +
+  # Stack the legend in one column
+  guides(colour = guide_legend(ncol = 1),
+         fill = guide_legend(ncol = 1)) +
+  theme(legend.position = "top")
+```
+
+Including only birds captured during the wintering window (`r comma(between_n$window[["birds"]])` birds, `r between_n$window[["returned"]]` returned) gave similar return rates: `r rate_text("first", "Birds captured during the wintering window")` after the first season and `r rate_text("later", "Birds captured during the wintering window")` after later seasons (Figure \@ref(fig:return-window)). First-capture date did not improve the model for these birds (ΔAIC = `r sprintf("%+.1f", daic_between("φ(TSM + φ₁ date)", "φ(TSM)", window_fits))` when added to TSM, compared with `r sprintf("%+.1f", daic_between("φ(TSM + φ₁ date)", "φ(TSM)"))` for all birds).
+
+```{r return-window, fig.height=3.5, fig.cap="Return rate (φ) after a bird's first season and after later seasons, for all birds and for birds captured during the wintering window. Lines = 95% CI. Estimates are from the TSM model without other predictors."}
+between_rates %>%
+  mutate(
+    # Names for the x-axis
+    interval = if_else(tsm == "first",
+                       "After first season",
+                       "After later seasons")) %>%
+  ggplot(aes(interval, est, colour = birds)) +
+  # Point = estimate, line = 95% CI
+  geom_pointrange(aes(ymin = lo, ymax = hi),
+                  position = position_dodge(width = 0.4)) +
+  # Label each estimate above its line
+  geom_text(aes(y = hi + 0.04, label = percent(est, 1)),
+            position = position_dodge(width = 0.4),
+            size = 3,
+            show.legend = FALSE) +
+  scale_colour_manual(values = c("#1F618D", "#D68910"), name = NULL) +
+  scale_y_continuous(labels = percent,
+                     limits = c(0, 1),
+                     expand = c(0, 0)) +
+  labs(x = NULL,
+       y = "Return rate (φ)",
+       title = "Return rate for all birds vs. wintering window birds",
+       subtitle = "Lines = 95% CI") +
+  theme(legend.position = "top")
+```
+
+A bird present at PANO had about a `r sprintf("%.0f%% (95%% CI %.0f-%.0f%%)", 100 * between_p_est[1], 100 * between_p_est[2], 100 * between_p_est[3])` chance of being captured at least once in a season. Net-hours and temperature did not improve the model for p (Table \@ref(tab:between-p-aic)).
+
+```{r between-p-aic}
+aic_table(between_p_fits) %>%
+  # Decimal places for each column
+  knitr::kable(digits = c(0, 0, 1, 1),
+               col.names = c("Model", "No. of parameters", "AIC", "ΔAIC"),
+               caption = "Candidate models for capture probability per season (p). All use the same model for φ (TSM + φ₁ date + φ₁ stay). ΔAIC = difference in AIC from the best-supported model.")
+```
+
+## Net fidelity
+
+<!-- Numbers below update when knitted. Recheck the wording against the tables when new data are added. -->
+From the `r first_net_season` season onward, `r net_value("Within a season", "Mean", birds)` Swamp Sparrows were captured at least twice within a season and `r net_value("Between seasons", "Mean", birds)` were captured in more than one season. Birds were captured closer to their other captures than expected by chance (Tables \@ref(tab:net-within-table) and \@ref(tab:net-between-table)). All captures were in the same net for `r percent(net_value("Within a season", "0\n(same net)"), 1)` of birds within a season (`r percent(net_value("Within a season", "0\n(same net)", chance), 1)` expected by chance) and `r percent(net_value("Between seasons", "0\n(same net)"), 1)` of birds between seasons (`r percent(net_value("Between seasons", "0\n(same net)", chance), 1)` expected by chance; Figure \@ref(fig:net-distance-fig)).
+
+```{r net-within-table}
+# net_table(): observed maximum distances and those expected by chance, for one comparison
+net_table <- function(which_type, caption) {
+  net_tests %>%
+    filter(type == which_type) %>%
+    mutate(
+      # Names for the table
+      stat = case_when(stat == "Mean" ~ "Mean maximum distance (m)",
+                       stat == "Median" ~ "Median maximum distance (m)",
+                       str_detect(stat, "same net") ~ "All captures in the same net (%)"),
+      # Show proportions as percentages
+      across(c(value, chance, lo, hi),
+             function(x) if_else(str_detect(stat, "%"), 100 * x, x))) %>%
+    # Leave out the other distance groups, which are in the figure
+    filter(!is.na(stat)) %>%
+    mutate(chance = sprintf("%.0f (%.0f-%.0f)", chance, lo, hi),
+           stat = fct_inorder(stat)) %>%
+    # Put all captures and the wintering window next to each other for each measure
+    arrange(stat, captures) %>%
+    select(stat, captures, birds, value, chance) %>%
+    knitr::kable(digits = 0,
+                 col.names = c("Measure", "Captures", "Birds", "Observed", "Expected by chance (95% range)"),
+                 caption = str_c(caption, ", ", first_net_season, " season onward. Expected by chance = nets shuffled among the Swamp Sparrows captured on the same day."))}
+
+net_table("Within a season",
+          "Maximum distance between the nets where each Swamp Sparrow was captured within a season")
+```
+
+```{r net-between-table}
+net_table("Between seasons",
+          "Maximum distance between the nets where each Swamp Sparrow was captured in different seasons")
+```
+
+```{r net-distance-fig, fig.cap=str_c("Maximum distance between the nets where each Swamp Sparrow was captured, within a season and between seasons. n = number of birds. Expected by chance = nets shuffled among the Swamp Sparrows captured on the same day. Lines = 95% range of ", comma(n_shuffles), " shuffles.")}
+net_tests %>%
+  filter(captures == "All captures",
+         !stat %in% c("Mean", "Median")) %>%
+  # One row for the observed value and one for the value expected by chance
+  pivot_longer(c(value, chance), names_to = "series", values_to = "proportion") %>%
+  mutate(
+    # Only the value expected by chance has a range
+    across(c(lo, hi), function(x) if_else(series == "chance", x, proportion)),
+    # Names for the legend
+    series = if_else(series == "chance", "Expected by chance (line = 95% range)", "Observed") %>%
+      fct_relevel("Observed"),
+    # Distances in order
+    stat = fct_relevel(stat, levels(distance_bin(0))),
+    # Panel titles with the number of birds
+    panel = str_c(type, " (n = ", birds, ")") %>%
+      fct_relevel(function(x) str_subset(x, "Within"))) %>%
+  ggplot(aes(stat, proportion, colour = series)) +
+  # Place the two points side by side
+  geom_linerange(aes(ymin = lo, ymax = hi),
+                 position = position_dodge(width = 0.5)) +
+  geom_point(size = 2.2,
+             position = position_dodge(width = 0.5)) +
+  facet_wrap(vars(panel)) +
+  scale_colour_manual(values = c("#1F618D", "#D68910"), name = NULL) +
+  scale_y_continuous(labels = percent,
+                     limits = c(0, 1),
+                     expand = c(0, 0)) +
+  labs(x = "Maximum distance between captures (m)",
+       y = "% of birds",
+       title = "Maximum distance between captures of the same bird") +
+  theme(legend.position = "top",
+        panel.grid.major.x = element_blank())
+```
+
+The difference from chance was larger when only captures during the wintering window were included. All captures were in the same net for `r percent(net_value("Within a season", "0\n(same net)", which_captures = "Wintering window only"), 1)` of birds within a season (`r percent(net_value("Within a season", "0\n(same net)", chance, "Wintering window only"), 1)` expected by chance) and `r percent(net_value("Between seasons", "0\n(same net)", which_captures = "Wintering window only"), 1)` of birds between seasons (`r percent(net_value("Between seasons", "0\n(same net)", chance, "Wintering window only"), 1)` expected by chance).
+
+The figure below shows how often birds were recaptured in each net and moved between nets. You may hover over a net or line to see the number of recaptures.
+
+```{r net-moves, fig.cap="Recaptures by net. Circle size = number of recaptures in the same net as the previous capture. Lines = recaptures in a different net, with thicker lines for more recaptures. Only lines with 5 or more recaptures are shown."}
+net_xy <-
+  nets %>%
+  filter(net %in% net_caps$net) %>%
+  transmute(net = as.character(net), lat, long)
+
+# Number of recaptures for each pair of nets, in either direction
+net_moves <-
+  recaps %>%
+  mutate(from = if_else(as.numeric(net) < as.numeric(previous_net), net, previous_net),
+         to = if_else(from == net, previous_net, net)) %>%
+  count(from, to) %>%
+  left_join(net_xy, by = c("from" = "net")) %>%
+  left_join(net_xy, by = c("to" = "net"), suffix = c("_from", "_to"))
+
+# Recaptures in the same net
+net_same <-
+  net_xy %>%
+  left_join(summarise(recaps,
+                      recaptures = n(),
+                      same = sum(same_net),
+                      .by = previous_net),
+            by = c("net" = "previous_net")) %>%
+  mutate(across(c(recaptures, same), function(x) coalesce(x, 0)))
+
+net_map <-
+  leaflet() %>%
+  addProviderTiles("Esri.WorldImagery")
+
+# Add one line for each pair of different nets with 5 or more recaptures
+for (i in which(net_moves$from != net_moves$to & net_moves$n >= 5)) {
+  net_map <-
+    net_map %>%
+    addPolylines(lng = c(net_moves$long_from[i], net_moves$long_to[i]),
+                 lat = c(net_moves$lat_from[i], net_moves$lat_to[i]),
+                 color = "#F5B041",
+                 # Line width in pixels
+                 weight = net_moves$n[i] / 2,
+                 opacity = 0.7,
+                 label = str_c("Nets ", net_moves$from[i], " and ", net_moves$to[i], ": ",
+                               net_moves$n[i], " recaptures"))}
+
+net_map %>%
+  addCircleMarkers(data = net_same,
+                   ~long, ~lat,
+                   # Square root makes the circle's area match the number of recaptures
+                   radius = ~4 + 2 * sqrt(same),
+                   color = "white",
+                   weight = 1,
+                   fillColor = "#2E86C1",
+                   fillOpacity = 0.9,
+                   label = ~str_c("Net ", net, ": ", same, " of ", recaptures,
+                                  " recaptures were in the same net")) %>%
+  addLegend("topright",
+            colors = c("#2E86C1", "#F5B041"),
+            labels = c("Recaptured in the same net", "Recaptured in a different net"),
+            opacity = 1)
+```
+
+<!-- Numbers below update when knitted. Recheck the wording against the tables when new data are added. -->
+Both adults and first-winter birds were recaptured in the same net more often than expected by chance, within a season and between seasons (Table \@ref(tab:net-age-table), Figure \@ref(fig:net-age-fig)). Within a season, `r percent(age_value("Within a season", "Adult", "same net"), 1)` of recaptures of adults were in the same net as the previous capture (`r percent(age_value("Within a season", "Adult", "same net", chance), 1)` expected by chance), compared with `r percent(age_value("Within a season", "First winter", "same net"), 1)` of recaptures of first-winter birds (`r percent(age_value("Within a season", "First winter", "same net", chance), 1)` expected by chance). Between seasons, the percentages were more similar: `r percent(age_value("Between seasons", "Adult", "same net"), 1)` for adults and `r percent(age_value("Between seasons", "First winter", "same net"), 1)` for first-winter birds returning as adults.
+
+<!-- Numbers below update when knitted. Recheck the wording against the AIC table when new data are added. -->
+The estimated range size (σ) during the wintering window was `r round(secr_sigma[["beta"]])` m (95% CI `r round(secr_sigma[["lcl"]])`-`r round(secr_sigma[["ucl"]])` m; `r comma(nrow(distinct(secr_caps, season, band)))` birds, counting a bird once per season). About 95% of a bird's activity was therefore within `r round(2.45 * secr_sigma[["beta"]])` m of the centre of its range. There was no clear support for a difference in range size between ages: σ of first-winter birds was `r sprintf("%.2f", secr_ratio[["beta"]])` times that of adults (95% CI `r sprintf("%.2f-%.2f", secr_ratio[["lcl"]], secr_ratio[["ucl"]])`), and adding age did not improve the model (Table \@ref(tab:range-aic)).
+
+```{r range-aic}
+knitr::kable(secr_aic,
+             # Decimal places for each column
+             digits = c(0, 0, 1, 1),
+             col.names = c("Model", "No. of parameters", "AIC", "ΔAIC"),
+             caption = str_c("Candidate models for range size (σ) during the wintering window, ", first_net_season, " season onward. g0 = capture probability at the centre of a bird's range. ΔAIC = difference in AIC from the best-supported model."))
+```
+
+```{r net-age-table}
+age_tests %>%
+  mutate(
+    # Show proportions as percentages
+    across(c(value, chance, lo, hi),
+           function(x) if_else(str_detect(stat, "%"), 100 * x, x)),
+    chance = sprintf("%.0f (%.0f-%.0f)", chance, lo, hi),
+    # Order of the rows
+    stat = fct_relevel(stat, same_net_stat, distance_stat),
+    type = fct_relevel(type, "Within a season")) %>%
+  arrange(stat, type, age) %>%
+  select(stat, type, age, n, value, chance) %>%
+  knitr::kable(digits = 0,
+               col.names = c("Measure", "Within or between seasons", "Age", "n", "Observed", "Expected by chance (95% range)"),
+               caption = str_c("Net fidelity of adults and first-winter birds, ", first_net_season, " season onward. Age = age at the previous capture. n = number of recaptures. Expected by chance = nets shuffled among the Swamp Sparrows captured on the same day."))
+```
+
+```{r net-age-fig, fig.cap="Recapture network by age. Circles = recaptures in the same net as the previous capture. Lines = recaptures in a different net. Circle size and line width = percentage of the recaptures in that panel. White points = nets without same-net recaptures in that panel. Age = age at the previous capture, so first-winter birds between seasons were returning as adults. Hover over a circle or line to see the number of recaptures."}
+# Satellite basemap: the same Esri imagery as the leaflet maps, downloaded as one image
+# (leaflet tiles can't be added to a ggplot). This needs an internet connection when knitting
+# Edges of the map = the outermost nets plus a margin (in degrees, about 40 m)
+map_x <- range(net_xy$long) + c(-1, 1) * 0.0004
+map_y <- range(net_xy$lat) + c(-1, 1) * 0.0004
+# Image size in pixels, with the same shape as the map in degrees so that Esri doesn't change its edges
+map_px <- round(700 * c(diff(map_x), diff(map_y)) / max(diff(map_x), diff(map_y)))
+basemap_file <- tempfile(fileext = ".png")
+download.file(
+  str_c("https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/export",
+        "?bbox=", str_flatten(sprintf("%.6f", c(map_x[1], map_y[1], map_x[2], map_y[2])), ","),
+        "&bboxSR=4326&imageSR=4326&size=", str_flatten(map_px, ","),
+        "&format=png&f=image"),
+  basemap_file,
+  mode = "wb",
+  quiet = TRUE)
+# png is installed with leaflet
+basemap <- png::readPNG(basemap_file)
+
+age_plot <-
+  recaps_aged %>%
+  # Count each pair of nets once, in either direction (as in the map above)
+  mutate(from = if_else(as.numeric(net) < as.numeric(previous_net), net, previous_net),
+         to = if_else(from == net, previous_net, net)) %>%
+  count(type, age = previous_age, from, to) %>%
+  left_join(net_xy, by = c("from" = "net")) %>%
+  left_join(net_xy, by = c("to" = "net"), suffix = c("_from", "_to")) %>%
+  mutate(
+    # Sizes are percentages of each panel's recaptures, because adults have far fewer recaptures than first-winter birds
+    proportion = n / sum(n),
+    .by = c(type, age)) %>%
+  mutate(
+    # Panel order
+    type = fct_relevel(type, "Within a season"),
+    # Text shown when hovering over a circle or line
+    tooltip = if_else(from == to,
+                      str_c("Net ", from, ": ", n, " recaptures in the same net"),
+                      str_c("Nets ", from, " and ", to, ": ", n, " recaptures"))) %>%
+  ggplot(aes(long_from, lat_from, tooltip = tooltip)) +
+  annotation_raster(basemap, map_x[1], map_x[2], map_y[1], map_y[2]) +
+  # Lines = recaptures in a different net
+  geom_segment_interactive(
+    aes(xend = long_to, yend = lat_to, linewidth = proportion),
+    colour = "#F5B041",
+    alpha = 0.7,
+    lineend = "round",
+    data = function(d) filter(d, from != to)) +
+  # Every net, so nets without same-net recaptures are still shown
+  geom_point(aes(long, lat),
+             data = net_xy,
+             inherit.aes = FALSE,
+             shape = 21,
+             colour = "grey40",
+             fill = "white",
+             size = 1.5) +
+  # Circles = recaptures in the same net
+  geom_point_interactive(
+    aes(size = proportion),
+    shape = 21,
+    # White outline so the circles stand out from the basemap
+    colour = "white",
+    fill = "#2E86C1",
+    data = function(d) filter(d, from == to)) +
+  # One panel per age and type, drawn as maps with the same scale
+  facet_grid(rows = vars(type), cols = vars(age)) +
+  coord_quickmap(xlim = map_x, ylim = map_y, expand = FALSE) +
+  scale_linewidth(range = c(0.3, 3),
+                  labels = percent,
+                  name = "Recaptured in a different net") +
+  # Circle area matches the percentage
+  scale_size_area(max_size = 8,
+                  labels = percent,
+                  name = "Recaptured in the same net") +
+  labs(x = NULL,
+       y = NULL,
+       title = "Recapture network by age",
+       subtitle = "Circle size and line width = % of the recaptures in that panel",
+       caption = "Basemap: Esri World Imagery") +
+  # Hide the coordinates
+  theme(legend.position = "top",
+        # Stack the two legends
+        legend.box = "vertical",
+        axis.text = element_blank(),
+        axis.ticks = element_blank(),
+        panel.grid = element_blank())
+
+# Make the figure interactive, with the same hover settings as the other figures
+girafe(
+  ggobj = age_plot,
+  width_svg = 9,
+  height_svg = 8,
+  options = list(
+    opts_hover(css = girafe_css("stroke:#C0392B;",
+                                point = "fill:#C0392B;stroke:#C0392B;")),
+    opts_tooltip(css = "background:white;color:black;border:1px solid grey;border-radius:4px;padding:6px;font-family:sans-serif;font-size:12px;"),
+    # Zoom up to 10 times
+    opts_zoom(min = 1, max = 10)))
+```
+
+Birds in their first winter may be less faithful to a net than adults (odds ratio `r sprintf("%.2f, 95%% CI %.2f-%.2f", net_age_or[1], net_age_or[2], net_age_or[3])`), but support for this effect was weak (ΔAIC = `r sprintf("%.1f", net_aic$dAIC[net_aic$model == "Net use only"])` for the model without age; Table \@ref(tab:net-aic-table)). There was no clear support for an effect of days between captures or habitat, or for a difference within and between seasons. The effect of age was also similar within and between seasons (ΔAIC = `r sprintf("%+.1f", AIC(net_fits[["Net use + age × between seasons"]]) - AIC(net_fits[["Net use + age"]]))` when age × between seasons was added to the model with age).
+
+```{r net-aic-table}
+net_aic %>%
+  # Decimal places for each column
+  knitr::kable(digits = c(0, 0, 1, 1),
+               col.names = c("Model", "No. of parameters", "AIC", "ΔAIC"),
+               caption = str_c("Candidate models for whether a Swamp Sparrow was recaptured in the same net as its previous capture (", nrow(recaps_aged), " recaptures of birds of known age). Net use = proportion of that day's other Swamp Sparrows captured in the previous net. ΔAIC = difference in AIC from the best-supported model."))
+```
+
+# Discussion
+
+## Seasonal patterns
+
+The high capture rates of newly banded birds in October and November reflect fall migration, when transients migrate through PANO. The second increase in March and April reflects spring migration.
+
+Recaptures can only come from birds already present, so the percentage of recaptures rises once new arrivals stop and the same birds keep turning up. The increase from December indicates the beginning of the wintering period. The percentage is low in fall, when migration dilutes the pool of residents. Spring migration did not have the same clear effect.
+
+## Transients and winter residents
+
+Many Swamp Sparrows newly captured in October were probably transients. We separated the `r fall_spring_n` birds that were only captured in fall and spring because it is unknown whether they stayed at PANO throughout the wintering period and were missed, or were moving through during both migration seasons.
+
+## Return between seasons
+
+Swamp Sparrows that had already returned to PANO were much more likely to come back again than birds in their first season. The lower return after the first season probably reflects transients that never wintered at PANO, along with young birds that died or settled elsewhere. These models cannot separate them.
+
+Birds first captured in fall returned less often, and this effect was not supported when we only included birds captured during the wintering window. This fits with fall transients lowering the return rate, as in the within-season models. However, fewer birds were captured during the window, so a small effect could be missed.
+
+## Net fidelity
+
+Swamp Sparrows were captured closer to their previous nets than expected by chance, both within a season and in later seasons. This suggests that wintering birds use small areas within PANO and come back to the same part of the site in later years. The pattern was stronger during the wintering window, possibly because birds move around more during migration.
+
+Hunter et al. (2022) also found that wintering Henslow's Sparrows were recaptured close to their earlier capture locations, both within and across years.
+
+Both adults and first-winter birds were faithful to their nets, and first-winter birds came back to the same nets when they returned as adults. Adults may be more faithful within a season, which would fit with adults holding wintering territories and first-winter birds moving around more, but support for this difference was weak. Range size during the wintering window did not clearly differ between ages either, so adults and first-winter birds appear to use PANO in a similar way through the winter.
+
+Brown et al. (2000) needed radio-telemetry to show that wintering Hermit Thrushes defended territories. Captures at `r nrow(net_m)` fixed nets can show that birds use small areas, but not whether they defend them.
+
+## Capture probability
+
+These models show that capture probability changes with temperature and humidity, but not why. Birds may move less when it is cold, or the nets may be easier to see in cold or dry conditions.
+
+## Limitations
+
+- **Resident persistence (φ₂₊):** Estimates near 100% are at the upper boundary and should not be read as complete retention. Their CIs may also be too narrow.
+- **Proportion of transients (τ):** December estimates were sensitive to the start date of the two-week periods and should not be interpreted as exact values. The start of the wintering window is approximate, because τ is uncertain in November.
+- **Return between seasons (φ):** This is a minimum estimate of site fidelity, because birds that died or wintered outside the netted area count as not returning. Birds captured again in their first season may return more often partly because they are easier to capture (e.g. their territory is close to the nets).
+- **Net fidelity:** Birds can only be captured at fixed nets, so distances are limited by the net layout and movements outside the netted area are not detected. A bird captured in the same net twice may still have used other areas between captures. Seasons before `r first_net_season` were excluded because most captures had no net number. Only two nets are in wet areas and three are close to trees, so an effect of habitat would be hard to detect.
+- **Age and wintering territories:** Most Swamp Sparrows at PANO are in their first winter, so there were few recaptures of adults. The range size model assumes that no birds arrive or leave during the wintering window, but some birds captured in November were probably transients and some birds died or left before April. Range size may be underestimated, because a range with a radius of 2.45 × σ is about as wide as the area covered by the nets, and it could not be estimated in fall or spring. The nets are `r round(min(net_dist[net_dist > 0]))`-`r round(max(net_dist))` m apart, so territories smaller than the distance between nets cannot be separated.
+- **Capture rates:** These are raw capture rates and do not account for differences in when sessions were held or in weather.
+
+# References
+
+Borchers, D. L., and M. G. Efford. 2008. Spatially explicit maximum likelihood methods for capture-recapture studies. Biometrics 64(2):377-385.
+
+Brown, D. R., P. C. Stouffer, and C. M. Strong. 2000. Movement and territoriality of wintering Hermit Thrushes in southeastern Louisiana. Wilson Bulletin 112(3):347-353. <https://doi.org/10.1676/0043-5643(2000)112[0347:MATOWH]2.0.CO;2>
+
+Efford, M. G. 2023. openCR: Open population capture-recapture models. R package version 2.2.6. <https://CRAN.R-project.org/package=openCR>
+
+Efford, M. G. 2025. secr: Spatially explicit capture-recapture models. R package. <https://CRAN.R-project.org/package=secr>
+
+Hunter, E. A., A. Dwire, and T. M. Schneider. 2022. Demography and site fidelity of a grassland bird, the Henslow's Sparrow, in powerline right-of-way habitat. Journal of Field Ornithology 93(1):9. <https://doi.org/10.5751/JFO-00077-930109>
+
+Jacoby, D. M. P., and R. Freeman. 2016. Emerging network-based tools in movement ecology. Trends in Ecology & Evolution 31(4):301-314. <https://doi.org/10.1016/j.tree.2016.01.011>

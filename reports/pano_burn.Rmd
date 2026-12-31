@@ -1,0 +1,808 @@
+---
+title: "Bird Banding After Fall Prescribed Burn"
+author: "Panola Mountain Banding Station"
+date: "2026-12-30"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(tidyverse)
+library(readxl)
+library(hms)
+library(leaflet)
+
+# shannon(): Shannon diversity index (H') from the number of birds of each species
+shannon <- function(n) -sum(n / sum(n) * log(n / sum(n)))
+
+# Number of falls before the burn to compare with (3 = 2023-2025, 4 = 2022-2025)
+years_before <- 4
+
+# season(): a season runs from October to February and is named for the year it starts in
+season <- function(date) year(date) - (month(date) < 7)
+
+# season_day(): the same day of the season, moved into the burn season (for plots and weeks)
+season_day <- function(date) make_date(fall_burn$year + (month(date) < 7), month(date), day(date))
+
+# Fall burn (the March burn was on the other side)
+fall_burn <-
+  read_excel("pano_data.xlsx", "burns") %>%
+  mutate(date = as.Date(date), year = year(date)) %>%
+  filter(month(date) >= 9) %>%
+  # Keep the most recent fall burn
+  slice_max(date)
+
+# Season dates, in the burn season: the same days are used for every year
+season_start <- make_date(fall_burn$year, 10, 25)
+# Last day of February
+season_end <- make_date(fall_burn$year + 1, 3, 1) - 1
+
+# Label for the years before the burn, e.g. "2022-2025"
+before_years <- str_glue("{fall_burn$year - years_before}-{fall_burn$year - 1}")
+
+# month_day(): date as a number, e.g. Oct 25 = 1025
+month_day <- function(date) month(date) * 100 + day(date)
+
+# day_label(): date as text, e.g. "October 25"
+day_label <- function(date) str_glue("{month(date, label = TRUE, abbr = FALSE)} {day(date)}")
+
+# Burn edge: everything east of this line was burned
+edge <- read_csv("burn_edge.csv", show_col_types = FALSE)
+
+# Nets, with metres from the nearest point on the edge (+ = inside the burn)
+nets <-
+  read_excel("pano_data.xlsx", "nets") %>%
+  # Pair every net with every point on the edge
+  crossing(select(edge, longitude, latitude)) %>%
+  # Distance to each point (one degree of latitude = 111,320 m)
+  mutate(from_edge = 111320 * sqrt(((long - longitude) * cos(lat * pi / 180))^2 +
+                                     (lat - latitude)^2) *
+           # East of the edge = inside the burn
+           if_else(long > longitude, 1, -1)) %>%
+  # Keep the nearest point for each net
+  slice_min(abs(from_edge), by = net, with_ties = FALSE) %>%
+  select(-longitude, -latitude)
+
+# One row per bird captured during the season, in the burn year and the years before it
+bands <-
+  read_excel("pano_data.xlsx", "captures", guess_max = 20000) %>%
+  filter((year - (month < 7)) %in% (fall_burn$year - years_before:0),
+         # Drop dates outside the season
+         !between(month * 100 + day,
+                  month_day(season_end + 1),
+                  month_day(season_start - 1)),
+         # New captures (N) and recaptures (R)
+         code %in% c("N", "R"),
+         !is.na(species)) %>%
+  transmute(date = make_date(year, month, day),
+            time = as.numeric(as_hms(time)),
+            net = as.numeric(net),
+            species) %>%
+  # Drop captures from before the burn in the burn season
+  filter(season(date) != fall_burn$year | date > fall_burn$date)
+
+# One row per net x session, with opening and closing in seconds after midnight
+# Sessions missing from per_net get every active net, open for the session's time_open to time_closed in the sessions sheet
+# Some dates have two rows in the sheet (some nets closed early, but not recorded which)
+# These get the sheet's total net-hours spread evenly over the nets
+# net_known = FALSE for these dates, so per-net analyses leave them out
+effort <-
+  read_excel("pano_data.xlsx", "per_net") %>%
+  transmute(net,
+            date = as.Date(datetime_open),
+            net_open = as.numeric(as_hms(datetime_open)),
+            net_closed = as.numeric(as_hms(datetime_closed))) %>%
+  # Add the sessions missing from per_net
+  {bind_rows(., anti_join(read_excel("pano_data.xlsx", "sessions") %>%
+                            transmute(date = as.Date(date),
+                                      net_open = as.numeric(as_hms(time_open)),
+                                      net_closed = as.numeric(as_hms(time_closed)),
+                                      net_hours) %>%
+                            summarise(net_open = min(net_open),
+                                      net_closed = max(net_closed),
+                                      net_hours = sum(net_hours),
+                                      net_known = n() == 1,
+                                      .by = date) %>%
+                            # Give each session every active net
+                            crossing(net = nets %>%
+                                       filter(!retired, !is.na(side)) %>%
+                                       pull(net)) %>%
+                            # Spread net-hours evenly if it isn't known which nets closed early
+                            mutate(net_closed = if_else(net_known, net_closed,
+                                                        net_open + 3600 * net_hours / n()),
+                                   .by = date) %>%
+                            select(-net_hours),
+                          .,
+                          by = "date"))} %>%
+  mutate(year = season(date),
+         # Sessions in per_net have known times for each net
+         net_known = coalesce(net_known, TRUE)) %>%
+  # Keep only dates with captures that are also in the sessions sheet
+  semi_join(bands, by = "date") %>%
+  semi_join(read_excel("pano_data.xlsx", "sessions") %>%
+              transmute(date = as.Date(date)),
+            by = "date") %>%
+  # Add the side, location and distance from the edge for each active net
+  inner_join(nets %>%
+               filter(!retired, !is.na(side)) %>%
+               select(net, side, lat, long, from_edge),
+             by = "net") %>%
+  mutate(treatment = if_else(side == fall_burn$side, "burn", "control") %>%
+           paste0("\n(", side, " nets)") %>%
+           # Put control nets first
+           fct_relevel(~ str_subset(.x, "control")),
+         # Labels for each season
+         fall = if_else(year == fall_burn$year,
+                        paste0(year, "\n(after burn)"),
+                        as.character(year)) %>%
+           factor())
+
+# by_session(): capture rate, richness and Shannon per session x group
+by_session <- function(effort, group) {
+  effort %>%
+    left_join(bands, by = c("date", "net"), multiple = "all") %>%
+    # The join repeats a net once per bird, so count each net's hours once
+    summarise(net_hours = sum((net_closed - net_open)[!duplicated(net)]) / 3600,
+              # Species of every bird captured, kept as a list
+              species = list(species[!is.na(species)]),
+              .by = c(date, {{ group }})) %>%
+    mutate(birds = lengths(species),
+           richness = map_int(species, n_distinct),
+           shannon = map_dbl(species, ~ shannon(table(.x))),
+           rate = 100 * birds / net_hours)}
+
+# burn_plot(): capture rate, richness and Shannon in three panels
+# color defaults to the x-axis group
+# Give other columns for color and/or shape to draw one dodged point per color x shape at each x
+burn_plot <- function(sessions, group, title, color = {{ group }}, shape = NULL) {
+  sessions %>%
+    # One row per session and metric, so each metric gets its own panel
+    pivot_longer(c(rate, richness, shannon), names_to = "metric") %>%
+    # Panel titles
+    mutate(metric = case_match(metric,
+                               "rate" ~ "Capture rate\n(birds / 100 net-hours)",
+                               "richness" ~ "Species richness\n(species / session)",
+                               "shannon" ~ "Shannon diversity\n(H' / session)") %>%
+             # Keep the panels in this order
+             fct_inorder()) %>%
+    ggplot(aes({{ group }}, value, color = {{ color }}, shape = {{ shape }})) +
+    # Faint points = single sessions
+    geom_point(aes(size = "Single session"), alpha = 0.35,
+               position = position_dodge(0.4)) +
+    # Error bars = SE
+    stat_summary(fun.data = mean_se, geom = "errorbar", width = 0.08,
+                 position = position_dodge(0.4)) +
+    # Large points = means
+    stat_summary(aes(size = "Mean of sessions ± SE"), fun = mean, geom = "point",
+                 position = position_dodge(0.4)) +
+    facet_wrap(~ metric, scales = "free_y") +
+    # Orange for the last group (the burn), blue for the rest
+    scale_color_manual(values = c(rep("#3B6E8F", n_distinct(pull(sessions, {{ color }})) - 1),
+                                  "#D9622B"),
+                       guide = "none") +
+    # Point sizes, with matching points in the legend
+    scale_size_manual(values = c(4, 1.5),
+                      guide = guide_legend(override.aes = list(alpha = c(1, 0.35),
+                                                               color = "grey30"))) +
+    # Start y at 0
+    scale_y_continuous(limits = c(0, NA),
+                       expand = expansion(mult = c(0, 0.05))) +
+    labs(title = title,
+         x = NULL,
+         y = NULL,
+         size = NULL) +
+    theme_bw() +
+    theme(legend.position = "bottom",
+          panel.grid.minor = element_blank(),
+          panel.grid.major.x = element_blank(),
+          strip.background = element_blank(),
+          strip.text = element_text(hjust = 0))}
+
+# side_label(): label for a side, e.g. "West (control) nets" or "East (burn side) nets"
+side_label <- function(side) {
+  case_when(side == "all" ~ "All nets",
+            side == fall_burn$side ~ str_glue("{str_to_title(side)} (burn side) nets"),
+            TRUE ~ str_glue("{str_to_title(side)} (control) nets"))
+}
+
+# Tables under the figures, built from the plotted values
+
+# summary_table(): mean ± SE across sessions of capture rate, richness and Shannon, per group
+summary_table <- function(sessions, group) {
+  sessions %>%
+    summarise(Sessions = n(),
+              # SE = standard deviation / square root of the number of sessions
+              across(c(rate, richness, shannon),
+                     ~ paste(round(mean(.x), 1), "±", round(sd(.x) / sqrt(length(.x)), 1))),
+              .by = {{ group }}) %>%
+    arrange(pick({{ group }})) %>%
+    # Figure labels have line breaks, which tables don't need
+    mutate(across({{ group }}, ~ str_replace_all(.x, "\n", " "))) %>%
+    # Column names for the table
+    rename_with(str_to_sentence, {{ group }}) %>%
+    rename(`Capture rate (birds / 100 net-hours)` = rate,
+           `Species richness (per session)` = richness,
+           `Shannon H'` = shannon) %>%
+    knitr::kable(caption = "Mean ± SE across sessions")
+}
+
+# season_table(): mean capture rate per session by month, earlier falls vs. this fall, per side
+season_table <- function(sessions) {
+  sessions %>%
+    mutate(Nets = side_label(side) %>% fct_relevel(~ str_subset(.x, "control")),
+           # Start the months at October instead of January
+           Month = month(date, label = TRUE, abbr = FALSE) %>% fct_shift(9),
+           # This fall vs. the 4 falls before it
+           period = if_else(year == fall_burn$year,
+                            as.character(year),
+                            before_years)) %>%
+    summarise(rate = round(mean(rate)), .by = c(Nets, Month, period)) %>%
+    arrange(Nets, Month, period) %>%
+    # One column for each period
+    pivot_wider(names_from = period, values_from = rate) %>%
+    knitr::kable(caption = "Mean capture rate per session (birds / 100 net-hours)")
+}
+
+# net_table(): mean per-net capture rate, average of earlier falls vs. this fall, per side
+net_table <- function(rates) {
+  rates %>%
+    mutate(after = period == as.character(fall_burn$year)) %>%
+    # Rate for each net, before and after the burn
+    summarise(before = mean(rate[!after]), after = mean(rate[after]), .by = c(net, side)) %>%
+    # Average of the nets on each side
+    summarise(before_mean = round(mean(before)),
+              after_mean = round(mean(after)),
+              # Number of nets with a lower capture rate this fall
+              lower = str_glue("{sum(after < before)} of {n()}"),
+              .by = side) %>%
+    # Put control nets first
+    arrange(side == fall_burn$side) %>%
+    mutate(side = side_label(side)) %>%
+    knitr::kable(col.names = c("Nets",
+                               str_glue("{before_years} Capture Rate"),
+                               str_glue("{fall_burn$year} Capture Rate"),
+                               str_glue("Nets with lower captures in {fall_burn$year}")),
+                 caption = "Mean per-net capture rate (birds / 100 net-hours)")
+}
+
+# species_change(): change in capture rate per species, this fall minus the mean of earlier falls
+species_change <- function() {
+  effort %>%
+    by_session(year) %>%
+    # Total net-hours for each year
+    mutate(net_hours = sum(net_hours), .by = year) %>%
+    # One row per bird
+    unnest(species) %>%
+    summarise(rate = 100 * n() / first(net_hours), .by = c(year, species)) %>%
+    # Species not captured in a year get a rate of 0
+    complete(year, species, fill = list(rate = 0)) %>%
+    summarise(change = rate[year == fall_burn$year] - mean(rate[year != fall_burn$year]),
+              .by = species) %>%
+    # MAWR was split in the 2026 list, and Georgia birds are Eastern Marsh-Wren
+    mutate(species = if_else(species == "MAWR", "EAMW", species)) %>%
+    # Add common names
+    left_join(read_csv("IBP-AOS-list26.csv", show_col_types = FALSE) %>%
+                select(species = SPEC, name = COMMONNAME),
+              by = "species")
+}
+
+# time_plot(): capture rate per session through the season
+# This fall is a bold line, and earlier falls are faint points with a loess trend
+# Sessions need a side column ("all" for all nets together), and each side gets its own panel
+time_plot <- function(sessions, title) {
+  sessions %>%
+    mutate(day = season_day(date),
+           after = year == fall_burn$year,
+           # Put the control panel first
+           panel = side_label(side) %>%
+             fct_relevel(~ str_subset(.x, "control")),
+           # Pale blue = earlier falls, orange = burn or all nets, dark blue = control
+           color = case_when(!after ~ "#8FB3CC",
+                             side %in% c("all", fall_burn$side) ~ "#D9622B",
+                             TRUE ~ "#2F6F9F"),
+           # Legend labels
+           label = case_when(!after ~ str_glue("{before_years} sessions and trend"),
+                             side == "all" ~ str_glue("{fall_burn$year} sessions (after burn)"),
+                             side == fall_burn$side ~ str_glue("{fall_burn$year} burn nets"),
+                             TRUE ~ str_glue("{fall_burn$year} control nets"))) %>%
+    {ggplot(., aes(day, rate, color = color)) +
+        # Earlier falls: points and trend line
+        geom_point(data = ~ filter(.x, !after), alpha = 0.7, size = 2) +
+        geom_smooth(data = ~ filter(.x, !after), method = "loess", formula = y ~ x,
+                    se = FALSE, linewidth = 1) +
+        # This fall: bold line and points
+        geom_line(data = ~ filter(.x, after), linewidth = 1.4) +
+        geom_point(data = ~ filter(.x, after), size = 3) +
+        facet_wrap(~ panel) +
+        # Use the colors in the color column, and show them in the legend
+        scale_color_identity(guide = "legend",
+                             breaks = unique(.$color),
+                             labels = unique(.$label)) +
+        # Show the whole season, with a label every 2 weeks
+        scale_x_date(limits = c(season_start, season_end),
+                     breaks = seq(season_start, season_end, by = "2 weeks"),
+                     date_labels = "%b\n%d",
+                     expand = expansion(mult = c(0, 0.02))) +
+        scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+        # Start y at 0
+        coord_cartesian(ylim = c(0, NA)) +
+        labs(title = title,
+             x = NULL,
+             y = "Birds / 100 net-hours",
+             color = NULL) +
+        theme_bw() +
+        theme(legend.position = "bottom",
+              panel.grid.minor = element_blank(),
+              panel.spacing = unit(1.5, "lines"),
+              strip.background = element_blank(),
+              strip.text = element_text(hjust = 0))}
+}
+
+```
+
+```{r text-values, include=FALSE}
+# Session dates in the burn year
+burn_dates <-
+  effort %>%
+  filter(year == fall_burn$year) %>%
+  distinct(date) %>%
+  arrange(date) %>%
+  pull(date)
+
+# Number of sessions in each earlier fall, and the range as text, e.g. "5-8"
+before_sessions <-
+  effort %>%
+  filter(year < fall_burn$year) %>%
+  distinct(year, date) %>%
+  count(year)
+before_range <- str_flatten(unique(range(before_sessions$n)), "-")
+
+# Sessions in the burn year with weather problems
+weather_sessions <-
+  read_excel("pano_data.xlsx", "sessions") %>%
+  mutate(date = as.Date(date),
+         across(c(time_open, time_closed, sunrise),
+                function(x) as.numeric(as_hms(x)))) %>%
+  filter(date %in% burn_dates, wind | rain | cold) %>%
+  arrange(date) %>%
+  mutate(
+    weather = case_when(rain ~ "rain", cold ~ "cold", wind ~ "wind"),
+    # Times as HH:MM
+    open = str_sub(format(as_hms(time_open)), 1, 5),
+    closed = str_sub(format(as_hms(time_closed)), 1, 5),
+    late = round((time_open - sunrise) / 60),
+    # What happened: closed after less than 3.5 hours, or opened over 30 minutes after sunrise
+    detail = case_when(
+      time_closed - time_open < 3.5 * 3600 & late <= 30 ~
+        str_glue("{weather} closed the nets at {closed} on {day_label(date)}"),
+      late > 30 ~
+        str_glue("{weather} delayed opening until {open} on {day_label(date)} ({late} minutes after sunrise)"),
+      .default = str_glue("{weather} affected the session on {day_label(date)}")))
+
+# Sessions where it isn't known which nets closed early
+unknown_nets <-
+  effort %>%
+  filter(!net_known) %>%
+  summarise(net_hours = sum(net_closed - net_open) / 3600,
+            .by = date)
+```
+
+# Introduction
+
+The purpose of this document is to report the impacts of the `r fall_burn$year` prescribed Fall burn at Panola Mountain State Park.
+
+# Method
+### Study site and design
+The banding station at Panola Mountain State Park uses 12 mist nets, 6 in the East field and 6 in the West field of the Power of Flight area. The East field was burned on `r day_label(fall_burn$date)`, `r fall_burn$year`. The West field was not burned in Fall, so its nets served as the control (though it had been burned in March 2026: see Caveats at the end of the document).
+
+The map below shows the capture locations at the banding station. 6 mist nets are on the burned East field, and 6 mist nets are on the unburned West field (control). The red line denotes the edge of the burn.
+
+```{r net-map, echo=FALSE}
+nets %>%
+  # Active nets with coordinates
+  filter(!is.na(lat),
+         !retired) %>%
+  leaflet() %>%
+  addProviderTiles("Esri.WorldImagery") %>%
+  addCircleMarkers(~long, ~lat,
+                   label = ~str_glue("Net {net}"),
+                   radius = 5,
+                   color = "white",
+                   weight = 1,
+                   # Orange = burn side, blue = control
+                   fillColor = ~if_else(side == fall_burn$side, "#D9622B", "#3B6E8F"),
+                   fillOpacity = 1) %>%
+  # Burn edge
+  addPolylines(edge$longitude, edge$latitude, color = "red", weight = 2) %>%
+  addLegend(colors = c("#D9622B", "#3B6E8F"),
+            labels = c("burn (east) nets", "control (west) nets"),
+            opacity = 1)
+```
+
+
+### Sampling
+We compared Fall and Winter sessions between `r day_label(season_start)` and `r day_label(season_end)` (of the following year) in `r fall_burn$year`, the year of the burn, with the same window in `r before_years`, before the burn. This covered `r length(burn_dates)` sessions in `r fall_burn$year` (`r day_label(min(burn_dates))` to `r day_label(max(burn_dates))`) and `r before_range` sessions in each earlier Fall, `r length(burn_dates) + sum(before_sessions$n)` sessions total.
+
+Nets were usually opened around sunrise and run for about four hours. Weather shortened `r nrow(weather_sessions)` of the `r fall_burn$year` sessions: `r weather_sessions %>% str_glue_data("{weather} on {day_label(date)}") %>% str_flatten_comma(" and ")`. We recorded opening and closing times for each net.
+
+For partially operated sessions without documentation on which nets were opened/closed, we used the session's opening and closing times for all active nets.
+
+Sessions before the burn in `r fall_burn$year` were excluded. 
+The last session before the burn (September 26) was a month earlier, before the October peak of migration and in warmer weather, so a within-year before/after comparison would confound the burn with the change in season. Instead, we compared `r fall_burn$year` with the same part of the season in previous years, using the West nets to account for year-to-year differences.
+
+### Response Variables
+For each session, and for each side of the field, we calculated:
+
+- **Capture Rate:** Birds per 100 net-hours, including new captures and recaptures
+
+- **Species Richness:** No. of species caught
+
+- **Shannon Diversity Index:** (H′).
+
+We also calculated capture rates for each net and each species, comparing `r fall_burn$year` with the mean of the `r before_years` yearly rates.
+
+### Statistical Analysis
+We fit a negative binomial generalized linear mixed model to the number of birds caught in each net in each session (`lme4::glmer.nb`).
+
+- **Fixed Effects:** period (`r before_years` vs. `r fall_burn$year`), side (West vs. East), the period × side interaction, and week of the season, to account for the decline in captures through Fall.
+
+- **Random Effects:** session date, for weather and other day-to-day variation, and net, for differences between net sites.
+
+Days since burn was not included as a covariate because it is only defined for `r fall_burn$year` and is nearly identical to week of the season in that year.
+
+We also perform a period × side interaction as a before-after-control-impact (BACI) test. We wanted to know if captures on East nets change more from `r before_years` to `r fall_burn$year` than captures on West nets. Effects are reported as rate ratios with 95% confidence intervals.
+
+# Results
+## Burned vs. Unburned Nets in `r fall_burn$year`
+The banding station operated `r effort %>% filter(year == fall_burn$year) %>% pull(date) %>% n_distinct()` sessions for the year `r fall_burn$year`. The following table shows the sessions conducted this year after the prescribed Fall burn.
+
+```{r sessions-2026, echo=FALSE}
+effort %>%
+  filter(year == fall_burn$year) %>%
+  by_session(NULL) %>%
+  # Add the number of nets, and the first opening and last closing time
+  left_join(effort %>%
+              summarise(Nets = n_distinct(net),
+                        `Nets open` = min(net_open),
+                        `Nets closed` = max(net_closed),
+                        .by = date),
+            by = "date") %>%
+  # List any weather problems in one column
+  left_join(read_excel("pano_data.xlsx", "sessions") %>%
+              transmute(date = as.Date(date), wind, rain, cold) %>%
+              pivot_longer(-date) %>%
+              summarise(Weather = str_flatten_comma(name[value %in% TRUE]), .by = date),
+            by = "date") %>%
+  transmute(Date = format(date, "%b %d"),
+            # Show times as HH:MM
+            across(c(`Nets open`, `Nets closed`),
+                   ~ str_sub(format(as_hms(.x)), 1, 5)),
+            Nets,
+            `Net-hours` = round(net_hours, 1),
+            Birds = birds,
+            Species = richness,
+            Weather) %>%
+  knitr::kable()
+```
+
+Weather shortened `r nrow(weather_sessions)` sessions (see the Weather column): `r str_flatten_comma(weather_sessions$detail, " and ")`. Capture rates are calculated per net-hour, so these shorter sessions count for less in the totals. However, captures are usually highest in the first hours after sunrise, so late starts probably lowered the capture rate of those sessions.
+
+Below are plots of the capture rate, species richness and Shannon diversity index for mist nets on the west (control) vs. the east (burned) side after the burn on `r format(fall_burn$date, "%B %d, %Y")`.
+
+```{r 2026-full, echo=FALSE}
+effort %>%
+  filter(year == fall_burn$year) %>%
+  by_session(treatment) %>%
+  burn_plot(treatment, str_glue("Burned vs. Control Nets in Fall {fall_burn$year}"))
+```
+
+```{r 2026-table, echo=FALSE}
+effort %>%
+  filter(year == fall_burn$year) %>%
+  by_session(treatment) %>%
+  summary_table(treatment)
+```
+
+## Comparison with `r before_years`
+We compare the captures of `r fall_burn$year` to the captures of `r before_years` below. Panola Mountain operated the following no. of sessions for the period `r day_label(season_start)` to `r day_label(season_end)`:
+
+```{r sessions-prior, echo=FALSE}
+effort %>%
+  filter(year <= fall_burn$year) %>%
+  by_session(year) %>%
+  summarise(Sessions = n(),
+            `Net-hours` = round(sum(net_hours)),
+            Birds = sum(birds),
+            `Birds / 100 net-hours` = round(100 * sum(birds) / sum(net_hours), 1),
+            .by = year) %>%
+  arrange(year) %>%
+  rename(Year = year) %>%
+  knitr::kable()
+```
+
+### Overall Captures
+The figures below show the overall capture rates, species richness and Shannon diversity index for `r before_years` (non-burn years) and `r fall_burn$year` (burn year).
+
+```{r prior-years-full, echo=FALSE}
+effort %>%
+  by_session(fall) %>%
+  burn_plot(fall, str_glue("Fall captures at all nets: {fall_burn$year} vs. {before_years}"))
+```
+
+```{r prior-years-table, echo=FALSE}
+effort %>%
+  by_session(fall) %>%
+  summary_table(fall)
+```
+
+### Capture Rate Through the Season
+To see whether capture rates drop into winter every year, the figures below show the capture rate of each session by date. Faint points are the `r before_years` sessions with a Loess trend line. The bold line joins Fall `r fall_burn$year`'s sessions.
+
+```{r season-full, echo=FALSE}
+effort %>%
+  by_session(year) %>%
+  # All nets together
+  mutate(side = "all") %>%
+  time_plot("Capture rate through the season for all nets")
+```
+
+```{r season-table, echo=FALSE}
+effort %>%
+  by_session(year) %>%
+  # All nets together
+  mutate(side = "all") %>%
+  season_table()
+```
+
+```{r season-net-full, echo=FALSE}
+effort %>%
+  by_session(c(year, side)) %>%
+  time_plot("Capture rate through the season: Burned vs. control nets")
+```
+
+```{r season-net-table, echo=FALSE}
+effort %>%
+  by_session(c(year, side)) %>%
+  season_table()
+```
+
+### Captures by Net
+The figures below show capture comparison between burned and control nets in `r fall_burn$year` and the previous `r years_before` Falls. Only `r fall_burn$year` had a prescribed Fall burn.
+
+```{r prior-years-net-full, echo=FALSE}
+effort %>%
+  by_session(c(fall, treatment, year, side)) %>%
+  # Only east nets in the burn year were burned
+  mutate(burned = if_else(year == fall_burn$year & side == fall_burn$side,
+                          "Burned", "Unburned") %>%
+           fct_relevel("Unburned")) %>%
+  burn_plot(fall, str_glue("Fall {fall_burn$year} vs. previous (unburned) Falls: Burned vs. control nets"),
+            burned, treatment) +
+  # Circles = west nets, triangles = east nets
+  scale_shape_manual(values = c(16, 17),
+                     labels = c("West (control) nets", "East (burn side) nets")) +
+  # Bring back the color legend, which burn_plot() hides
+  guides(color = "legend") +
+  labs(color = NULL, shape = NULL)
+```
+
+```{r prior-years-net-table, echo=FALSE}
+effort %>%
+  by_session(c(fall, side)) %>%
+  # Put control nets first
+  mutate(side = side_label(side) %>% fct_relevel(~ str_subset(.x, "control"))) %>%
+  summary_table(c(fall, side))
+```
+
+Below shows a map of capture rates by net, with bigger sized points reflecting higher capture rates. Bold points show capture rates for this Fall after the burn, and lighter points show the average of the yearly capture rates for `r before_years` (no Fall burn).
+
+`r if (nrow(unknown_nets) > 0) unknown_nets %>% str_glue_data("The {day_label(date)}, {year(date)} session is left out of the per-net map and plot below: one net was closed early that day, but which net was not recorded. It is included in all other analyses, using the session's total of {round(net_hours, 1)} net-hours.") %>% str_flatten(" ")`
+
+```{r capture-map-full, echo=FALSE}
+# Capture rate per net and year, then the mean of earlier falls vs. this fall
+net_rates <-
+  effort %>%
+  # Leave out sessions where it isn't known which nets closed early
+  filter(net_known) %>%
+  by_session(c(year, net, side, lat, long, from_edge)) %>%
+  # Rate for each net in each year
+  summarise(rate = 100 * sum(birds) / sum(net_hours),
+            .by = c(year, net, side, lat, long, from_edge)) %>%
+  mutate(period = if_else(year == fall_burn$year,
+                          as.character(year),
+                          before_years)) %>%
+  # Average the yearly rates within each period
+  summarise(rate = mean(rate),
+            .by = c(period, net, side, lat, long, from_edge)) %>%
+  # Put earlier falls first, so this fall is drawn on top
+  arrange(period) %>%
+  mutate(burned = side == fall_burn$side,
+         # Legend labels
+         label = case_when(period == as.character(fall_burn$year) & burned ~ str_glue("{period} burn nets"),
+                           period == as.character(fall_burn$year) ~ str_glue("{period} control nets"),
+                           TRUE ~ str_glue("{period} nets (unburned)")),
+         # Orange = burn nets, dark blue = control nets, pale blue = earlier falls
+         color = case_when(period == as.character(fall_burn$year) & burned ~ "#D9622B",
+                           period == as.character(fall_burn$year) ~ "#2F6F9F",
+                           TRUE ~ "#A9C4D6"))
+
+# Map of capture rates
+net_rates %>%
+  leaflet() %>%
+  addProviderTiles("Esri.WorldImagery") %>%
+  # Burn edge
+  addPolylines(edge$longitude, edge$latitude, color = "red", weight = 2) %>%
+  addCircles(~long, ~lat,
+             # Square root makes the circle's area match the capture rate
+             radius = ~2 * sqrt(rate),
+             group = ~period,
+             label = ~str_glue("Net {net}, {period}: {round(rate)} birds / 100 net-hours"),
+             color = "white",
+             weight = 1,
+             fillColor = ~color,
+             fillOpacity = 0.85) %>%
+  # Checkboxes to show or hide each period
+  addLayersControl(overlayGroups = unique(net_rates$period),
+                   options = layersControlOptions(collapsed = FALSE)) %>%
+  addLegend(colors = c(rev(unique(net_rates$color)), "red"),
+            labels = c(rev(unique(net_rates$label)), "burn edge"),
+            title = "Circle area = capture rate",
+            opacity = 1)
+```
+
+```{r capture-map-table, echo=FALSE}
+net_table(net_rates)
+```
+
+Below shows the same capture rates against each net's distance from the burn edge. Each net's line runs from its `r before_years` average (pale) to this Fall (bold).
+
+```{r capture-distance-full, echo=FALSE}
+net_rates %>%
+  ggplot(aes(from_edge, rate)) +
+  # Burn edge
+  geom_vline(xintercept = 0, color = "red") +
+  # Join each net's two periods
+  geom_line(aes(group = net), color = "grey60") +
+  geom_point(aes(color = color, shape = burned), size = 3) +
+  # Net numbers, next to this fall's points
+  ggrepel::geom_text_repel(aes(label = net),
+                           data = ~ filter(.x, period == as.character(fall_burn$year)),
+                           size = 3,
+                           # Keeps the labels in the same place each time
+                           seed = 1) +
+  # Use the colors in the color column, and show them in the legend
+  scale_color_identity(guide = "legend",
+                       breaks = rev(unique(net_rates$color)),
+                       labels = rev(unique(net_rates$label))) +
+  # Circles = west nets, triangles = east nets
+  scale_shape_manual(values = c(16, 17),
+                     labels = c("West (control) nets", "East (burn side) nets")) +
+  scale_y_continuous(expand = expansion(mult = c(0.03, 0.05)),
+                     breaks = seq(0, 300, by = 50)) +
+  scale_x_continuous(limits = c(-60, 180),
+                     breaks = seq(-60, 180, by = 20)) +
+  labs(title = "Capture rate per net by distance from the burn edge",
+       subtitle = "Red line = burn edge. Numbers are net numbers.",
+       x = "Metres from burn edge (unburned < 0 < burned)",
+       y = "Birds / 100 net-hours",
+       color = NULL,
+       shape = NULL) +
+  theme_bw() +
+  theme(legend.position = "bottom",
+        legend.box = "vertical",
+        panel.grid.minor = element_blank())
+```
+
+### Captures by species
+Below shows the change in capture rates by species for this Fall (burned) compared to the past `r years_before` Falls (unburned).
+
+```{r captures-species-full, echo=FALSE}
+species_change() %>%
+  # Order species by their change
+  ggplot(aes(change, fct_reorder(name, change), fill = change > 0)) +
+  geom_col() +
+  geom_vline(xintercept = 0) +
+  # Orange = decrease, blue = increase
+  scale_fill_manual(values = c("#D9622B", "#3B6E8F"), guide = "none") +
+  labs(title = str_glue("Change in Capture Rate by Species: Fall {fall_burn$year} vs. {before_years}"),
+       subtitle = "All nets",
+       x = "Change in birds / 100 net-hours",
+       y = NULL) +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank(),
+        panel.grid.major.y = element_blank())
+```
+
+*Change in birds / 100 net-hours*
+
+- **Largest declines:** `r species_change() %>% slice_min(change, n = 5) %>% str_glue_data("{name} ({round(change, 1)})") %>% str_flatten_comma()`
+- **Increases:** `r species_change() %>% filter(change > 0) %>% arrange(desc(change)) %>% str_glue_data("{name} (+{round(change, 1)})") %>% str_flatten_comma()`
+
+## Modeling Effect of Burn on Captures
+To test whether the burn changed capture rates, we fit a negative binomial mixed model to the number of birds caught in each net in each session (`lme4::glmer.nb`).
+
+- **Fixed effects:** Year (`r before_years` vs. `r fall_burn$year`), side (west vs. east nets), their interaction, and weeks since `r day_label(season_start)` for the decline through the season.
+- **Random effects:** session date (weather and other day-to-day differences) and net (differences between net sites).
+- **Burn effect:** Year x side interaction, a before-after-control-impact (BACI) comparison. We want to find out if the East (burned) nets capture rates changed more or less than the West (unburned) nets?
+
+```{r burn-model, include=FALSE}
+# Negative binomial mixed model for the number of birds in each net and session
+burn_model <-
+  effort %>%
+  by_session(c(year, net, side)) %>%
+  mutate(period = if_else(year == fall_burn$year, "after", "before") %>%
+           # Compare against before the burn
+           fct_relevel("before"),
+         # Compare against the control side
+         side = fct_relevel(side, fall_burn$side, after = Inf),
+         # Weeks since the start of the season
+         week = as.numeric(season_day(date) - season_start) / 7,
+         date = factor(date)) %>%
+  # period * side includes both effects and their interaction (BACI)
+  # offset() accounts for net-hours, and (1 | ...) are the random effects
+  lme4::glmer.nb(birds ~ period * side + week + offset(log(net_hours)) +
+                   (1 | date) + (1 | net),
+                 data = .)
+```
+
+```{r burn-effects, include=FALSE}
+# Each effect as a rate ratio
+burn_effects <-
+  summary(burn_model)$coefficients %>%
+  as_tibble(rownames = "term") %>%
+  set_names(c("term", "est", "se", "z", "p")) %>%
+  filter(term != "(Intercept)") %>%
+  # The east-side change is the sum of the period and interaction terms (2nd and 5th coefficients)
+  # Its SE comes from the model's covariance
+  bind_rows(tibble(term = "east_change",
+                   est = sum(lme4::fixef(burn_model)[c(2, 5)]),
+                   se = sqrt(sum(as.matrix(vcov(burn_model))[c(2, 5), c(2, 5)])),
+                   # Two-sided p-value
+                   p = 2 * pnorm(-abs(est / se)))) %>%
+  transmute(term,
+            # Names for the table
+            Effect = case_when(term == "periodafter" ~ str_glue("{fall_burn$year} vs. {before_years}, west (control) nets"),
+                               term == "east_change" ~ str_glue("{fall_burn$year} vs. {before_years}, east (burn side) nets"),
+                               term == "week" ~ "Each week later in the season",
+                               str_detect(term, ":") ~ "Effect on burned nets in addition to the effect of burn on control nets (BACI)",
+                               TRUE ~ str_glue("East vs. west nets, {before_years}")),
+            # exp() turns the estimate and its 95% confidence limits into rate ratios
+            ratio = exp(est),
+            ci = str_glue("{round(exp(est - 1.96 * se), 2)} to {round(exp(est + 1.96 * se), 2)}"),
+            p) %>%
+  # Put the change on each side first
+  arrange(match(term, c("periodafter", "east_change")))
+```
+
+```{r burn-model-table, echo=FALSE}
+burn_effects %>%
+  transmute(Effect,
+            `Rate ratio` = ratio,
+            `95% CI` = ci,
+            # Round p to 2 significant digits
+            p = as.character(signif(p, 2))) %>%
+  knitr::kable(digits = 2)
+```
+
+**Summary:** `r burn_effects %>% filter(term %in% c("periodafter", "east_change")) %>% mutate(side = c("Control (west)", "Burn side (east)"), change = if_else(ratio < 1, str_glue("{round(100 * (1 - ratio))}% fewer"), str_glue("{round(100 * (ratio - 1))}% more")), sig = if_else(p < 0.05, "statistically significant", "not statistically significant")) %>% str_glue_data("{side} nets caught {change} birds per net-hour in {fall_burn$year} than in {before_years} (rate ratio {round(ratio, 2)}, 95% CI {ci}, p = {if_else(p < 0.001, '< 0.001', as.character(signif(p, 2)))}; {sig}).") %>% str_flatten(" ")` `r burn_effects %>% filter(str_detect(term, ":")) %>% str_glue_data("The difference in change between the two sides {if_else(p < 0.05, 'was', 'was not')} statistically significant (BACI ratio {round(ratio, 2)}, 95% CI {ci}, p = {if_else(p < 0.001, '< 0.001', as.character(signif(p, 2)))}).")`
+
+`r if (Sys.Date() <= season_end) str_glue("Data collection continues through {day_label(season_end)}, {year(season_end)}. The latest session in this report was {day_label(max(burn_dates))}, {year(max(burn_dates))}, so the {fall_burn$year} averages above cover only the earlier part of the season, when capture rates are higher. The model adjusts for this, but more sessions could change the estimates and which effects are statistically significant.")`
+
+## Caveats
+These results describe one Fall after one burn, and several things besides the burn could explain the differences between years and between the two fields:
+
+- **Year-to-year conditions.** Capture rates vary between years for reasons unrelated to the burn (e.g birds breeding elsewhere, regional weather, food availability). This Fall, El Niño affected migration, so lower captures in `r fall_burn$year` may partly reflect a shift in migration timing rather than the burn.
+
+- **No replications for Fall burns** Because `r fall_burn$year` is the only year with a Fall prescribed burn, it can't be separated from anything else that differed in `r fall_burn$year` (El Niño, weather, the shortened sessions, the March burn of the west field). 
+
+- **Nets not starting from same conditions** The West field was also burned in March 2026, while East field was not burned, so starting conditions were not equal.
+
+- **Few, shortened sessions.** There were `r effort %>% filter(year == fall_burn$year) %>% pull(date) %>% n_distinct()` sessions in `r fall_burn$year` and `r before_range` in each earlier Fall, on different dates each year. Because capture rates fall through the season, the timing of sessions affects yearly averages (though the model adjusts for timing with a linear seasonal trend). Weather shortened `r nrow(weather_sessions)` of the `r fall_burn$year` sessions (`r weather_sessions %>% distinct(weather) %>% pull(weather) %>% str_flatten_comma(" and ")`). 
+
+- **Short-term response** The first session after the burn was `r effort %>% filter(date > fall_burn$date) %>% pull(date) %>% min() %>% {as.numeric(. - fall_burn$date)}` days after it. These results show the immediate response; vegetation regrowth will change the habitat over the coming seasons.
+
+- **Capture rate is an index, not a count of birds present.** Removing vegetation can change how visible nets are and how birds move through the field. These impact capture rates, which is not entirely reflective of the no. of birds utilizing the habitat.
